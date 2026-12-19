@@ -1,0 +1,199 @@
+import Foundation
+
+public struct PipelineResult: Codable, Sendable {
+    public let metadata: VideoMetadata
+    public let transcript: TranscriptResult
+    public let clips: [ViralClipCandidate]
+    public let gemmaBackend: HardwareBackend
+    public let visionBackend: HardwareBackend?
+    public let totalElapsedSeconds: Double
+
+    public init(
+        metadata: VideoMetadata,
+        transcript: TranscriptResult,
+        clips: [ViralClipCandidate],
+        gemmaBackend: HardwareBackend,
+        visionBackend: HardwareBackend?,
+        totalElapsedSeconds: Double
+    ) {
+        self.metadata = metadata
+        self.transcript = transcript
+        self.clips = clips
+        self.gemmaBackend = gemmaBackend
+        self.visionBackend = visionBackend
+        self.totalElapsedSeconds = totalElapsedSeconds
+    }
+}
+
+/// Orchestrates the complete on-device SmartClip pipeline using LiteRT:
+/// 1. Qwen3-ASR 1.7B (Metal GPU via LiteRT-LM) -> timed transcript + word alignment
+/// 2. Gemma 4 E2B (ANE via LiteRT-LM Core AI) -> viral clip discovery, scoring, hooks & highlight keywords
+/// 3. RF-DETR Nano 320 (ANE via LiteRT C API Core AI) -> 9:16 active-speaker reframing trajectory
+/// 4. Hardware VideoToolbox + CoreImage -> finished 9:16 short videos with dynamic word-by-word subtitles
+public final class SmartClipPipeline: @unchecked Sendable {
+    public let asrEngine = Qwen3ASREngine()
+    public let gemmaAnalyzer = Gemma4ClipAnalyzer()
+    public let reframer = RFDETRReframer()
+
+    public init() {}
+
+    public func runFullPipeline(
+        videoURL: URL,
+        outputDirectory: URL,
+        config: PipelineConfig = PipelineConfig(),
+        onProgress: (@Sendable (PipelineProgress) -> Void)? = nil
+    ) async throws -> PipelineResult {
+        let totalStart = CFAbsoluteTimeGetCurrent()
+        try FileManager.default.createDirectory(at: outputDirectory, withIntermediateDirectories: true)
+
+        onProgress?(PipelineProgress(stage: .extractingAudio, fraction: 0.02, message: "Inspecting \(videoURL.lastPathComponent)..."))
+        let metadata = try await VideoInspector.inspect(url: videoURL)
+        let playableURL = try await VideoInspector.ensurePlayableURL(for: videoURL)
+
+        // Stage 1: On-device ASR (Qwen3-ASR 1.7B on Metal GPU)
+        let transcript = try await asrEngine.transcribeVideo(at: playableURL) { frac, msg in
+            onProgress?(PipelineProgress(
+                stage: .transcribing,
+                fraction: 0.05 + frac * 0.35,
+                message: msg,
+                activeBackend: .gpu
+            ))
+        }
+        // Release ASR weights before loading Gemma 4 + RF-DETR to keep unified memory low
+        asrEngine.unload()
+
+        // Stage 2: On-device Viral Clip Selection (Gemma 4 E2B on ANE)
+        let (discoveredClips, gemmaBackend, _) = try await gemmaAnalyzer.findViralClips(
+            in: transcript,
+            config: config
+        ) { frac, msg in
+            onProgress?(PipelineProgress(
+                stage: .analyzingClips,
+                fraction: 0.40 + frac * 0.22,
+                message: msg,
+                activeBackend: ModelRegistry.supportsAppleCoreAIANE ? .ane : .gpu
+            ))
+        }
+        gemmaAnalyzer.unload()
+
+        var clips = discoveredClips
+        var visionBackend: HardwareBackend? = nil
+
+        // Stage 3: On-device AI Active-Speaker 9:16 Auto-Reframing (RF-DETR Nano on ANE)
+        let totalClipCount = max(1, clips.count)
+        if config.enableAutoReframe && config.aspectRatio != .original {
+            for i in clips.indices {
+                try Task.checkCancellation()
+                let clipBase = 0.62 + 0.16 * (Double(i) / Double(totalClipCount))
+                let clipSpan = 0.16 / Double(totalClipCount)
+                let track = try await reframer.trackClip(
+                    videoURL: playableURL,
+                    start: clips[i].startTime,
+                    end: clips[i].endTime,
+                    sampleFPS: config.reframeSampleFPS
+                ) { frac, msg in
+                    onProgress?(PipelineProgress(
+                        stage: .reframing,
+                        fraction: clipBase + frac * clipSpan,
+                        message: "Clip \(i + 1)/\(totalClipCount): \(msg)",
+                        activeBackend: ModelRegistry.supportsAppleCoreAIANE ? .ane : .gpu
+                    ))
+                }
+                clips[i].cropTrack = track
+                visionBackend = track.backend
+            }
+            reframer.unload()
+        }
+
+        // Stage 4: Export finished shorts with dynamic subtitles
+        if config.exportAllImmediately {
+            for i in clips.indices {
+                try Task.checkCancellation()
+                let slug = String(format: "short_%02d_score%d_%@", clips[i].rank, clips[i].score, clips[i].safeFileSlug)
+                let mp4URL = outputDirectory.appendingPathComponent("\(slug).mp4")
+                let srtURL = outputDirectory.appendingPathComponent("\(slug).srt")
+
+                let clipBase = 0.78 + 0.21 * (Double(i) / Double(totalClipCount))
+                let clipSpan = 0.21 / Double(totalClipCount)
+
+                try await ShortVideoExporter.exportShort(
+                    sourceVideoURL: playableURL,
+                    clip: clips[i],
+                    outputVideoURL: mp4URL,
+                    outputSRTURL: srtURL,
+                    style: config.subtitleStyle,
+                    aspectRatio: config.aspectRatio
+                ) { frac, msg in
+                    onProgress?(PipelineProgress(
+                        stage: .rendering,
+                        fraction: clipBase + frac * clipSpan,
+                        message: "Clip \(i + 1)/\(totalClipCount): \(msg)",
+                        activeBackend: .gpu
+                    ))
+                }
+                clips[i].exportedVideoPath = mp4URL.path
+                clips[i].exportedSRTPath = srtURL.path
+            }
+        }
+
+        let totalElapsed = CFAbsoluteTimeGetCurrent() - totalStart
+        onProgress?(PipelineProgress(
+            stage: .completed,
+            fraction: 1.0,
+            message: String(format: "Generated %d short(s) in %.1fs", clips.count, totalElapsed),
+            activeBackend: gemmaBackend
+        ))
+
+        return PipelineResult(
+            metadata: metadata,
+            transcript: transcript,
+            clips: clips,
+            gemmaBackend: gemmaBackend,
+            visionBackend: visionBackend,
+            totalElapsedSeconds: totalElapsed
+        )
+    }
+
+    /// Re-exports a single clip (e.g. after changing subtitle style, aspect ratio, or trim range in UI).
+    public func exportSingleClip(
+        videoURL: URL,
+        clip: ViralClipCandidate,
+        outputDirectory: URL,
+        style: SubtitleStyle,
+        aspectRatio: AspectRatioPreset,
+        reframeIfMissing: Bool = true,
+        onProgress: (@Sendable (Double, String) -> Void)? = nil
+    ) async throws -> ViralClipCandidate {
+        var updated = clip
+        let playableURL = try await VideoInspector.ensurePlayableURL(for: videoURL)
+        if reframeIfMissing && aspectRatio != .original && updated.cropTrack == nil {
+            updated.cropTrack = try await reframer.trackClip(
+                videoURL: playableURL,
+                start: updated.startTime,
+                end: updated.endTime
+            ) { frac, msg in
+                onProgress?(frac * 0.35, msg)
+            }
+        }
+
+        try FileManager.default.createDirectory(at: outputDirectory, withIntermediateDirectories: true)
+        let slug = String(format: "short_%02d_%@_%@", updated.rank, style.rawValue, updated.safeFileSlug)
+        let mp4URL = outputDirectory.appendingPathComponent("\(slug).mp4")
+        let srtURL = outputDirectory.appendingPathComponent("\(slug).srt")
+
+        try await ShortVideoExporter.exportShort(
+            sourceVideoURL: playableURL,
+            clip: updated,
+            outputVideoURL: mp4URL,
+            outputSRTURL: srtURL,
+            style: style,
+            aspectRatio: aspectRatio
+        ) { frac, msg in
+            onProgress?(0.35 + frac * 0.65, msg)
+        }
+
+        updated.exportedVideoPath = mp4URL.path
+        updated.exportedSRTPath = srtURL.path
+        return updated
+    }
+}

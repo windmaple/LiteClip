@@ -1,0 +1,15 @@
+.DS_Store
+/.build/
+/Packages/
+xcuserdata/
+DerivedData/
+.swiftpm/
+SmartClip.app/
+*.xcodeproj
+*.mp4
+*.mov
+*.webm
+*.mkv
+*.wav
+*.srt
+*.zip

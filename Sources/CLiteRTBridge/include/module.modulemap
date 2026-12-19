@@ -1,0 +1,4 @@
+module CLiteRTBridge {
+    header "litert_c_bridge.h"
+    export *
+}

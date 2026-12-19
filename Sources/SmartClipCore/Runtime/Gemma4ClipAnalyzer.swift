@@ -1,0 +1,681 @@
+import CLiteRTLM
+import Foundation
+
+public enum Gemma4AnalyzerError: LocalizedError {
+    case emptyTranscript
+    case runtimeError(String)
+
+    public var errorDescription: String? {
+        switch self {
+        case .emptyTranscript: return "Cannot analyze viral clips: transcript is empty."
+        case .runtimeError(let msg): return "Gemma 4 LiteRT-LM error: \(msg)"
+        }
+    }
+}
+
+/// On-device viral clip discovery, virality scoring, hook generation, and keyword extraction
+/// powered by `litert-community/gemma-4-E2B-it-litert-lm` running on the Apple Neural Engine (ANE)
+/// via LiteRT-LM + Apple Core AI (with automatic Metal GPU fallback on macOS < 27).
+public final class Gemma4ClipAnalyzer: @unchecked Sendable {
+    private let lock = NSLock()
+    private var engineHandle: OpaquePointer?
+    private var loadedModelID: String?
+    private var activeBackend: HardwareBackend = .ane
+
+    public init() {}
+
+    deinit {
+        unload()
+    }
+
+    public func unload() {
+        lock.lock()
+        let handle = engineHandle
+        engineHandle = nil
+        loadedModelID = nil
+        lock.unlock()
+        if let handle {
+            litert_lm_engine_delete(handle)
+        }
+    }
+
+    public func ensureLoaded(
+        variant: GemmaContextVariant = .ane4k,
+        progress: (@Sendable (Double, String) -> Void)? = nil
+    ) async throws -> (spec: SmartClipModelSpec, backend: HardwareBackend) {
+        let spec = ModelRegistry.shared.preferredGemmaSpec(for: variant)
+        let modelURL = try await ModelRegistry.shared.ensureModel(spec, progress: { frac, msg in
+            progress?(frac * 0.75, msg)
+        })
+
+        lock.lock()
+        if engineHandle != nil && loadedModelID == spec.id {
+            let backend = activeBackend
+            lock.unlock()
+            return (spec, backend)
+        }
+        lock.unlock()
+
+        let useNPU = (spec.preferredBackend == .ane && ModelRegistry.supportsAppleCoreAIANE)
+        var dispatchDirPath: String? = nil
+        if useNPU {
+            let dir = try await LiteRTDispatchManager.shared.ensureAppleCoreAIDispatchDirectory { msg in
+                progress?(0.80, msg)
+            }
+            dispatchDirPath = dir.path
+        }
+
+        let targetBackend: HardwareBackend = useNPU ? .ane : .gpu
+        progress?(0.85, "Loading \(spec.displayName) on \(targetBackend.badgeLabel)...")
+
+        let cacheDir = ModelRegistry.shared.cacheDir(for: spec.id).path
+        let maxTokens = useNPU ? variant.maxTokens : 8192
+
+        let handle: OpaquePointer = try await Task.detached(priority: .userInitiated) {
+            var settings: OpaquePointer?
+            let backendStr = useNPU ? "npu" : "gpu"
+            try Self.check(
+                litert_lm_engine_settings_create(modelURL.path, backendStr, nil, nil, &settings),
+                "litert_lm_engine_settings_create(\(backendStr))"
+            )
+            guard let settings else {
+                throw Gemma4AnalyzerError.runtimeError("Failed to allocate LiteRT-LM settings.")
+            }
+            defer { litert_lm_engine_settings_delete(settings) }
+
+            if let dispatchDirPath {
+                try Self.check(
+                    litert_lm_engine_settings_set_litert_dispatch_lib_dir(settings, dispatchDirPath),
+                    "litert_lm_engine_settings_set_litert_dispatch_lib_dir"
+                )
+            }
+            try Self.check(
+                litert_lm_engine_settings_set_cache_dir(settings, cacheDir),
+                "litert_lm_engine_settings_set_cache_dir"
+            )
+            try Self.check(
+                litert_lm_engine_settings_set_max_num_tokens(settings, Int32(maxTokens)),
+                "litert_lm_engine_settings_set_max_num_tokens"
+            )
+
+            // Enable MTP speculative decoding on ANE for ~2x faster decode
+            if useNPU {
+                var specConfig: OpaquePointer?
+                if litert_lm_speculative_decoding_config_create(&specConfig) == kLiteRtLmStatusOk,
+                   let specConfig {
+                    defer { litert_lm_speculative_decoding_config_delete(specConfig) }
+                    _ = litert_lm_speculative_decoding_config_set_mode(specConfig, kLiteRtLmSpeculativeDecodingModeOn)
+                    _ = litert_lm_engine_settings_set_speculative_decoding_config(settings, specConfig)
+                }
+            }
+
+            var engine: OpaquePointer?
+            try Self.check(
+                litert_lm_engine_create(settings, &engine),
+                "litert_lm_engine_create(gemma4-\(backendStr))"
+            )
+            guard let engine else {
+                throw Gemma4AnalyzerError.runtimeError("LiteRT-LM Gemma 4 engine returned NULL.")
+            }
+            return engine
+        }.value
+
+        lock.lock()
+        let old = engineHandle
+        engineHandle = handle
+        loadedModelID = spec.id
+        activeBackend = targetBackend
+        lock.unlock()
+        if let old {
+            litert_lm_engine_delete(old)
+        }
+
+        progress?(1.0, "\(spec.displayName) ready on \(targetBackend.badgeLabel)")
+        return (spec, targetBackend)
+    }
+
+    /// Discovers top viral short clips from `transcript` using Gemma 4 on ANE (or Metal GPU fallback).
+    public func findViralClips(
+        in transcript: TranscriptResult,
+        config: PipelineConfig,
+        progress: (@Sendable (Double, String) -> Void)? = nil
+    ) async throws -> (clips: [ViralClipCandidate], backend: HardwareBackend, elapsedSeconds: Double) {
+        guard !transcript.segments.isEmpty else {
+            throw Gemma4AnalyzerError.emptyTranscript
+        }
+        let startClock = CFAbsoluteTimeGetCurrent()
+        let (_, backend) = try await ensureLoaded(variant: config.gemmaVariant, progress: { frac, msg in
+            progress?(frac * 0.25, msg)
+        })
+
+        // Determine prompt char budget per window (conservative ~3.2 chars/token to fit prompt + output safely)
+        let maxPromptChars: Int = (config.gemmaVariant == .ane32k) ? 28_000 : 7_500
+        let windows = Self.partitionSegmentsIntoWindows(transcript.segments, maxChars: maxPromptChars)
+
+        var rawCandidates: [ViralClipCandidate] = []
+        let totalWindows = max(1, windows.count)
+
+        for (wIdx, segSlice) in windows.enumerated() {
+            try Task.checkCancellation()
+            let frac = 0.25 + 0.70 * (Double(wIdx) / Double(totalWindows))
+            progress?(
+                frac,
+                "Gemma 4 (\(backend.badgeLabel)) analyzing viral moments (section \(wIdx + 1)/\(totalWindows))..."
+            )
+
+            let clipsWanted = max(1, min(config.maxClips, totalWindows == 1 ? config.maxClips : 2))
+            let (systemPrompt, userPrompt) = Self.buildClipDiscoveryPrompt(
+                segments: segSlice,
+                videoDuration: transcript.duration,
+                clipsWanted: clipsWanted,
+                minSec: config.minClipSeconds,
+                maxSec: config.maxClipSeconds,
+                customFocus: config.customFocusPrompt
+            )
+
+            let rawReply = try await generate(
+                systemPrompt: systemPrompt,
+                userPrompt: userPrompt,
+                maxOutputTokens: 1024,
+                enableSpeculative: (backend == .ane)
+            )
+
+            let parsed = Self.parseClipCandidatesJSON(
+                rawReply,
+                allSegments: transcript.segments,
+                videoDuration: transcript.duration,
+                minSec: config.minClipSeconds,
+                maxSec: config.maxClipSeconds
+            )
+            rawCandidates.append(contentsOf: parsed)
+        }
+
+        // Deduplicate overlapping windows, sort by virality score, and cap to config.maxClips
+        var finalClips = Self.deduplicateAndRank(
+            rawCandidates,
+            maxClips: config.maxClips
+        )
+
+        // If the video is very short or Gemma returned fewer valid clips than needed,
+        // guarantee at least 1 well-framed clip covering the strongest spoken segment.
+        if finalClips.isEmpty {
+            finalClips = [
+                Self.makeFallbackClip(
+                    segments: transcript.segments,
+                    videoDuration: transcript.duration,
+                    maxSec: config.maxClipSeconds
+                )
+            ]
+        }
+
+        // Attach clipped segments + re-rank 1..N
+        for i in finalClips.indices {
+            finalClips[i].rank = i + 1
+            finalClips[i].segments = Self.extractSegmentsForClip(
+                allSegments: transcript.segments,
+                startTime: finalClips[i].startTime,
+                endTime: finalClips[i].endTime
+            )
+        }
+
+        let elapsed = CFAbsoluteTimeGetCurrent() - startClock
+        progress?(1.0, String(format: "Found %d viral clips via Gemma 4 (%@) in %.1fs", finalClips.count, backend.badgeLabel, elapsed))
+        return (finalClips, backend, elapsed)
+    }
+
+    // MARK: - Low-Level LiteRT-LM Generation
+
+    public func generate(
+        systemPrompt: String,
+        userPrompt: String,
+        maxOutputTokens: Int = 1024,
+        enableSpeculative: Bool = true
+    ) async throws -> String {
+        try await Task.detached(priority: .userInitiated) { [self] in
+            try self.generateSync(
+                systemPrompt: systemPrompt,
+                userPrompt: userPrompt,
+                maxOutputTokens: maxOutputTokens,
+                enableSpeculative: enableSpeculative
+            )
+        }.value
+    }
+
+    private func generateSync(
+        systemPrompt: String,
+        userPrompt: String,
+        maxOutputTokens: Int,
+        enableSpeculative: Bool
+    ) throws -> String {
+        lock.lock()
+        defer { lock.unlock() }
+
+        guard let engine = engineHandle else {
+            throw Gemma4AnalyzerError.runtimeError("Gemma 4 engine is not loaded.")
+        }
+
+        var sessionConfig: OpaquePointer?
+        try Self.check(litert_lm_session_config_create(&sessionConfig), "litert_lm_session_config_create")
+        guard let sessionConfig else { throw Gemma4AnalyzerError.runtimeError("Null session config.") }
+        defer { litert_lm_session_config_delete(sessionConfig) }
+
+        var samplerParams: OpaquePointer?
+        if litert_lm_sampler_params_create(kLiteRtLmSamplerTypeTopP, &samplerParams) == kLiteRtLmStatusOk,
+           let samplerParams {
+            defer { litert_lm_sampler_params_delete(samplerParams) }
+            _ = litert_lm_sampler_params_set_top_k(samplerParams, 40)
+            _ = litert_lm_sampler_params_set_top_p(samplerParams, 0.92)
+            _ = litert_lm_sampler_params_set_temperature(samplerParams, 0.25)
+            _ = litert_lm_sampler_params_set_seed(samplerParams, 42)
+            _ = litert_lm_session_config_set_sampler_params(sessionConfig, samplerParams)
+        }
+
+        if enableSpeculative {
+            var specConfig: OpaquePointer?
+            if litert_lm_speculative_decoding_config_create(&specConfig) == kLiteRtLmStatusOk,
+               let specConfig {
+                defer { litert_lm_speculative_decoding_config_delete(specConfig) }
+                _ = litert_lm_speculative_decoding_config_set_mode(specConfig, kLiteRtLmSpeculativeDecodingModeOn)
+                _ = litert_lm_session_config_set_speculative_decoding_config(sessionConfig, specConfig)
+            }
+        }
+
+        var convConfig: OpaquePointer?
+        try Self.check(litert_lm_conversation_config_create(&convConfig), "litert_lm_conversation_config_create")
+        guard let convConfig else { throw Gemma4AnalyzerError.runtimeError("Null conversation config.") }
+        defer { litert_lm_conversation_config_delete(convConfig) }
+
+        try Self.check(
+            litert_lm_conversation_config_set_session_config(convConfig, sessionConfig),
+            "litert_lm_conversation_config_set_session_config"
+        )
+
+        let systemJSON = try Self.serializeJSON([["type": "text", "text": systemPrompt]])
+        try Self.check(
+            litert_lm_conversation_config_set_system_message(convConfig, systemJSON),
+            "litert_lm_conversation_config_set_system_message"
+        )
+
+        var thinkingConfig: OpaquePointer?
+        if litert_lm_thinking_config_create(&thinkingConfig) == kLiteRtLmStatusOk,
+           let thinkingConfig {
+            defer { litert_lm_thinking_config_delete(thinkingConfig) }
+            _ = litert_lm_thinking_config_set_enable_thinking(thinkingConfig, false)
+            _ = litert_lm_thinking_config_set_thinking_token_budget(thinkingConfig, 0)
+            _ = litert_lm_conversation_config_set_thinking_config(convConfig, thinkingConfig)
+        }
+
+        var conversation: OpaquePointer?
+        try Self.check(
+            litert_lm_conversation_create(engine, convConfig, &conversation),
+            "litert_lm_conversation_create"
+        )
+        guard let conversation else { throw Gemma4AnalyzerError.runtimeError("Null conversation.") }
+        defer { litert_lm_conversation_delete(conversation) }
+
+        var optionalArgs: OpaquePointer?
+        try Self.check(
+            litert_lm_conversation_optional_args_create(&optionalArgs),
+            "litert_lm_conversation_optional_args_create"
+        )
+        guard let optionalArgs else { throw Gemma4AnalyzerError.runtimeError("Null optional args.") }
+        defer { litert_lm_conversation_optional_args_delete(optionalArgs) }
+        _ = litert_lm_conversation_optional_args_set_max_output_tokens(optionalArgs, Int32(maxOutputTokens))
+
+        if litert_lm_thinking_config_create(&thinkingConfig) == kLiteRtLmStatusOk,
+           let thinkingConfig {
+            defer { litert_lm_thinking_config_delete(thinkingConfig) }
+            _ = litert_lm_thinking_config_set_enable_thinking(thinkingConfig, false)
+            _ = litert_lm_thinking_config_set_thinking_token_budget(thinkingConfig, 0)
+            _ = litert_lm_conversation_optional_args_set_thinking_config(optionalArgs, thinkingConfig)
+        }
+
+        let userJSON = try Self.serializeJSON([
+            "role": "user",
+            "content": [["type": "text", "text": userPrompt]]
+        ])
+
+        var responsePtr: OpaquePointer?
+        try Self.check(
+            litert_lm_conversation_send_message(conversation, userJSON, nil, optionalArgs, &responsePtr),
+            "litert_lm_conversation_send_message"
+        )
+        guard let responsePtr else { throw Gemma4AnalyzerError.runtimeError("Null response.") }
+        defer { litert_lm_json_response_delete(responsePtr) }
+
+        var responseCStr: UnsafePointer<CChar>?
+        try Self.check(
+            litert_lm_json_response_get_string(responsePtr, &responseCStr),
+            "litert_lm_json_response_get_string"
+        )
+        guard let responseCStr else { throw Gemma4AnalyzerError.runtimeError("Null response text.") }
+
+        return Self.extractAssistantText(fromResponseJSON: String(cString: responseCStr))
+    }
+
+    // MARK: - Prompt Engineering & Robust Parsing
+
+    public static func buildClipDiscoveryPrompt(
+        segments: [TranscriptSegment],
+        videoDuration: TimeInterval,
+        clipsWanted: Int,
+        minSec: Double,
+        maxSec: Double,
+        customFocus: String
+    ) -> (system: String, user: String) {
+        let effectiveMin = min(minSec, max(5.0, videoDuration * 0.6))
+        let effectiveMax = min(maxSec, max(effectiveMin + 2.0, videoDuration))
+
+        let system = """
+        You are an expert viral short-form video editor specializing in YouTube Shorts, TikTok, and Instagram Reels.
+        Analyze the timestamped transcript and select the most compelling, self-contained viral short clips.
+        Output ONLY a valid JSON array with no markdown fences and no extra commentary.
+        Each object in the JSON array MUST contain:
+        - "start": number (start timestamp in seconds, matching a transcript segment start)
+        - "end": number (end timestamp in seconds, matching a transcript segment end, duration between \(Int(effectiveMin))s and \(Int(effectiveMax))s)
+        - "title": string (catchy viral title, <= 55 chars, same language as the transcript)
+        - "hook": string (punchy 1-sentence opening hook)
+        - "reason": string (brief explanation of why viewers will watch to the end and share)
+        - "score": integer 0-100 (overall virality score)
+        - "hook_score": integer 0-100
+        - "flow_score": integer 0-100
+        - "engagement_score": integer 0-100
+        - "shareability_score": integer 0-100
+        - "keywords": array of 3-5 impactful single words from that clip to highlight in bold color captions
+        """
+
+        var lines: [String] = []
+        lines.reserveCapacity(segments.count)
+        for seg in segments {
+            let s = String(format: "%.1f", seg.startTime)
+            let e = String(format: "%.1f", seg.endTime)
+            lines.append("[\(s)-\(e)] \(seg.text)")
+        }
+
+        var userParts: [String] = [
+            "Select up to \(clipsWanted) non-overlapping viral short clip(s) between \(Int(effectiveMin))s and \(Int(effectiveMax))s long (video total: \(String(format: "%.1f", videoDuration))s)."
+        ]
+        let focus = customFocus.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !focus.isEmpty {
+            userParts.append("Editorial focus: \(focus)")
+        }
+        userParts.append("Transcript:\n" + lines.joined(separator: "\n"))
+        userParts.append("Return ONLY the JSON array:")
+
+        return (system, userParts.joined(separator: "\n\n"))
+    }
+
+    public static func partitionSegmentsIntoWindows(
+        _ segments: [TranscriptSegment],
+        maxChars: Int
+    ) -> [[TranscriptSegment]] {
+        guard !segments.isEmpty else { return [] }
+        var windows: [[TranscriptSegment]] = []
+        var current: [TranscriptSegment] = []
+        var currentChars = 0
+
+        for seg in segments {
+            let lineLen = seg.text.count + 16
+            if !current.isEmpty && currentChars + lineLen > maxChars {
+                windows.append(current)
+                // Keep 3 segments of overlap so viral moments across window seams aren't split
+                let overlap = Array(current.suffix(3))
+                current = overlap
+                currentChars = overlap.reduce(0) { $0 + $1.text.count + 16 }
+            }
+            current.append(seg)
+            currentChars += lineLen
+        }
+        if !current.isEmpty {
+            windows.append(current)
+        }
+        return windows
+    }
+
+    public static func parseClipCandidatesJSON(
+        _ rawContent: String,
+        allSegments: [TranscriptSegment],
+        videoDuration: TimeInterval,
+        minSec: Double,
+        maxSec: Double
+    ) -> [ViralClipCandidate] {
+        var cleaned = rawContent.trimmingCharacters(in: .whitespacesAndNewlines)
+        for marker in ["</think>", "<thought|>", "<channel|>"] {
+            if let r = cleaned.range(of: marker, options: .backwards) {
+                cleaned = String(cleaned[r.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+        }
+
+        // Extract JSON array [...] (or wrap single {...} object into an array)
+        var jsonString: String?
+        if let start = cleaned.firstIndex(of: "["),
+           let end = cleaned.lastIndex(of: "]"),
+           start <= end {
+            jsonString = String(cleaned[start...end])
+        } else if let start = cleaned.firstIndex(of: "{"),
+                  let end = cleaned.lastIndex(of: "}"),
+                  start <= end {
+            jsonString = "[\(cleaned[start...end])]"
+        }
+
+        guard let slice = jsonString,
+              let data = slice.data(using: .utf8),
+              let rawArray = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] else {
+            return []
+        }
+
+        let effectiveMin = min(minSec, max(4.0, videoDuration * 0.5))
+        var candidates: [ViralClipCandidate] = []
+
+        for item in rawArray {
+            guard let rawStart = extractDouble(item["start"] ?? item["start_time"]),
+                  let rawEnd = extractDouble(item["end"] ?? item["end_time"]) else {
+                continue
+            }
+
+            // Snap to nearest segment boundaries for clean speech entry/exit
+            var start = snapStart(rawStart, in: allSegments)
+            var end = snapEnd(rawEnd, in: allSegments)
+            start = max(0, min(videoDuration - 1.0, start))
+            end = max(start + 3.0, min(videoDuration, end))
+
+            // Enforce reasonable clip length bounds
+            if end - start > maxSec + 8.0 {
+                end = snapEnd(start + maxSec, in: allSegments)
+                end = min(videoDuration, max(start + effectiveMin, end))
+            }
+            if end - start < effectiveMin && videoDuration >= effectiveMin {
+                end = min(videoDuration, snapEnd(start + effectiveMin, in: allSegments))
+                if end - start < effectiveMin {
+                    start = max(0, snapStart(end - effectiveMin, in: allSegments))
+                }
+            }
+
+            let title = ((item["title"] as? String) ?? "Viral Highlight")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let hook = ((item["hook"] as? String) ?? title)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let reason = ((item["reason"] as? String) ?? "High-retention moment with strong opening hook.")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let score = extractInt(item["score"]) ?? 82
+            let breakdown = ViralityBreakdown(
+                hook: extractInt(item["hook_score"]) ?? min(100, score + 3),
+                flow: extractInt(item["flow_score"]) ?? score,
+                engagement: extractInt(item["engagement_score"]) ?? max(50, score - 2),
+                shareability: extractInt(item["shareability_score"]) ?? max(50, score - 4)
+            )
+            let keywords = (item["keywords"] as? [String] ?? item["highlight_keywords"] as? [String] ?? [])
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty }
+
+            candidates.append(
+                ViralClipCandidate(
+                    rank: candidates.count + 1,
+                    title: title.isEmpty ? "Viral Highlight" : title,
+                    hook: hook,
+                    reason: reason,
+                    score: score,
+                    breakdown: breakdown,
+                    startTime: start,
+                    endTime: end,
+                    highlightKeywords: keywords
+                )
+            )
+        }
+        return candidates
+    }
+
+    public static func deduplicateAndRank(
+        _ candidates: [ViralClipCandidate],
+        maxClips: Int
+    ) -> [ViralClipCandidate] {
+        let sorted = candidates.sorted { a, b in
+            if a.score != b.score { return a.score > b.score }
+            return a.startTime < b.startTime
+        }
+        var selected: [ViralClipCandidate] = []
+        for cand in sorted {
+            let overlaps = selected.contains { existing in
+                let interStart = max(existing.startTime, cand.startTime)
+                let interEnd = min(existing.endTime, cand.endTime)
+                let overlap = max(0, interEnd - interStart)
+                let minDur = max(1.0, min(existing.duration, cand.duration))
+                return (overlap / minDur) > 0.45
+            }
+            if !overlaps {
+                selected.append(cand)
+                if selected.count >= maxClips { break }
+            }
+        }
+        return selected
+    }
+
+    public static func extractSegmentsForClip(
+        allSegments: [TranscriptSegment],
+        startTime: TimeInterval,
+        endTime: TimeInterval
+    ) -> [TranscriptSegment] {
+        var result: [TranscriptSegment] = []
+        var nextID = 1
+        for seg in allSegments {
+            guard seg.endTime > startTime + 0.05 && seg.startTime < endTime - 0.05 else { continue }
+            let clippedStart = max(startTime, seg.startTime)
+            let clippedEnd = min(endTime, seg.endTime)
+            let words = seg.words.filter { $0.endTime > startTime && $0.startTime < endTime }
+                .map { w in
+                    WordTiming(
+                        word: w.word,
+                        startTime: max(0, w.startTime - startTime),
+                        endTime: max(0.04, min(endTime - startTime, w.endTime - startTime))
+                    )
+                }
+            let effectiveWords = words.isEmpty
+                ? SRTFormatter.synthesizeWordTimings(
+                    text: seg.text,
+                    startTime: clippedStart - startTime,
+                    endTime: clippedEnd - startTime
+                )
+                : words
+            result.append(
+                TranscriptSegment(
+                    id: nextID,
+                    startTime: max(0, clippedStart - startTime),
+                    endTime: max(0.1, clippedEnd - startTime),
+                    text: seg.text,
+                    language: seg.language,
+                    words: effectiveWords
+                )
+            )
+            nextID += 1
+        }
+        return result
+    }
+
+    private static func makeFallbackClip(
+        segments: [TranscriptSegment],
+        videoDuration: TimeInterval,
+        maxSec: Double
+    ) -> ViralClipCandidate {
+        let start = segments.first?.startTime ?? 0
+        let targetEnd = min(videoDuration, start + maxSec)
+        let end = snapEnd(targetEnd, in: segments)
+        let firstLine = segments.first?.text ?? "Featured Highlight"
+        let shortTitle = String(firstLine.prefix(52))
+        return ViralClipCandidate(
+            rank: 1,
+            title: shortTitle,
+            hook: firstLine,
+            reason: "Auto-selected opening highlight with complete spoken arc.",
+            score: 80,
+            breakdown: ViralityBreakdown(hook: 82, flow: 80, engagement: 79, shareability: 78),
+            startTime: start,
+            endTime: max(start + 3.0, min(videoDuration, end)),
+            highlightKeywords: []
+        )
+    }
+
+    private static func snapStart(_ t: TimeInterval, in segments: [TranscriptSegment]) -> TimeInterval {
+        guard let nearest = segments.min(by: { abs($0.startTime - t) < abs($1.startTime - t) }) else {
+            return t
+        }
+        return abs(nearest.startTime - t) <= 3.5 ? nearest.startTime : t
+    }
+
+    private static func snapEnd(_ t: TimeInterval, in segments: [TranscriptSegment]) -> TimeInterval {
+        guard let nearest = segments.min(by: { abs($0.endTime - t) < abs($1.endTime - t) }) else {
+            return t
+        }
+        return abs(nearest.endTime - t) <= 3.5 ? nearest.endTime : t
+    }
+
+    private static func extractDouble(_ any: Any?) -> Double? {
+        if let d = any as? Double { return d }
+        if let i = any as? Int { return Double(i) }
+        if let n = any as? NSNumber { return n.doubleValue }
+        if let s = any as? String {
+            let trimmed = s.trimmingCharacters(in: .whitespacesAndNewlines)
+            if let direct = Double(trimmed) { return direct }
+            // Support MM:SS or HH:MM:SS if model emits formatted timestamps
+            let parts = trimmed.split(separator: ":").compactMap { Double($0) }
+            if parts.count == 2 { return parts[0] * 60 + parts[1] }
+            if parts.count == 3 { return parts[0] * 3600 + parts[1] * 60 + parts[2] }
+        }
+        return nil
+    }
+
+    private static func extractInt(_ any: Any?) -> Int? {
+        if let i = any as? Int { return i }
+        if let d = any as? Double { return Int(d.rounded()) }
+        if let n = any as? NSNumber { return n.intValue }
+        if let s = any as? String { return Int(s.trimmingCharacters(in: .whitespacesAndNewlines)) }
+        return nil
+    }
+
+    private static func serializeJSON(_ object: Any) throws -> String {
+        let data = try JSONSerialization.data(withJSONObject: object)
+        guard let str = String(data: data, encoding: .utf8) else {
+            throw Gemma4AnalyzerError.runtimeError("Failed to serialize JSON.")
+        }
+        return str
+    }
+
+    private static func extractAssistantText(fromResponseJSON rawJSON: String) -> String {
+        guard let data = rawJSON.data(using: .utf8),
+              let dict = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return rawJSON
+        }
+        if let str = dict["content"] as? String { return str }
+        if let items = dict["content"] as? [[String: Any]] {
+            let texts = items.compactMap { ($0["type"] as? String) == "text" ? ($0["text"] as? String) : nil }
+            if !texts.isEmpty { return texts.joined() }
+        }
+        return rawJSON
+    }
+
+    private static func check(_ status: LiteRtLmStatusCode, _ op: String) throws {
+        guard status == kLiteRtLmStatusOk else {
+            let detail = litert_lm_get_last_error_message().map { String(cString: $0) } ?? "status \(status.rawValue)"
+            throw Gemma4AnalyzerError.runtimeError("\(op) failed: \(detail)")
+        }
+    }
+}
