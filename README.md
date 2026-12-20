@@ -12,7 +12,9 @@ All models are sourced from [huggingface.co/litert-community](https://huggingfac
 
 | Stage | Model (`litert-community`) | Hardware | Purpose |
 | :--- | :--- | :--- | :--- |
-| **LLM (Viral Clip Selection)** | [`gemma-4-E2B-it-litert-lm`](https://huggingface.co/litert-community/gemma-4-E2B-it-litert-lm) (`gemma-4-E2B-it_coreai_4k.litertlm` / `coreai_4k_32k`) | **ANE** (Metal GPU fallback on macOS < 27) | Finds viral highlights, scores Hook/Flow/Engagement/Shareability (0-100), writes titles & hooks, picks power keywords for caption pops |
+| **LLM (Default - Fast ANE)** | [`gemma-4-E2B-it-litert-lm`](https://huggingface.co/litert-community/gemma-4-E2B-it-litert-lm) (`gemma-4-E2B-it_coreai_4k.litertlm` / `coreai_4k_32k`) | **ANE** (Metal GPU fallback on macOS < 27) | Fast on-device viral highlight selection, 0-100 scoring, hooks, and highlight keywords |
+| **LLM (High Quality MoE)** | [`gemma-4-26B-A4B-it-litert-lm`](https://huggingface.co/litert-community/gemma-4-26B-A4B-it-litert-lm) (`gemma-4-26B-A4B-it-gpu.litertlm`, 16.7 GB) | **Metal GPU** | Gemma 4 26B MoE (4B active) with MTP speculative decoding & up to 256K context (24GB+ Macs) |
+| **LLM (Long Context MoE)** | [`Qwen4-35B-A3B`](https://huggingface.co/litert-community/Qwen4-35B-A3B) (`qwen4-35b-a3b-q2.litertlm` / `q3` / `q4`) | **Metal GPU** | Qwen4 35B MoE (3B active) with Q2 (16GB+ Mac), Q3 (24GB+ Mac), and Q4 (32GB+ Mac) variants |
 | **Vision (Auto-Reframe)** | [`MediaPipe-ObjectDetector-RFDETR-Nano`](https://huggingface.co/litert-community/MediaPipe-ObjectDetector-RFDETR-Nano) (`rfdetr_nano_ane_apple_silicon_320_q100.tflite`) | **ANE** (Metal GPU fallback) | 100% single-partition ANE active speaker & subject tracking + shot-cut detection + smooth 9:16 crop trajectory (~15-30 ms/frame) |
 | **ASR (Transcription)** | [`Qwen3-ASR-1.7B`](https://huggingface.co/litert-community/Qwen3-ASR-1.7B) (`Qwen3-ASR-1.7B.litertlm`) | **Metal GPU** (ANE N/A on `litert-community`) | Multilingual speech-to-text (30 languages) with VAD windowing & speech-energy-guided word timing alignment |
 
@@ -38,21 +40,27 @@ open SmartClip.app
 You can run via `swift run smartclip-cli ...` or directly via `./SmartClip.app/Contents/MacOS/smartclip-cli ...`:
 
 ```bash
-# 1. Inspect or pre-download the ANE-first LiteRT model stack
+# 1. Inspect, download, or remove LiteRT models
+./SmartClip.app/Contents/MacOS/smartclip-cli models
 ./SmartClip.app/Contents/MacOS/smartclip-cli models --download-all
+./SmartClip.app/Contents/MacOS/smartclip-cli models --download gemma4-26b-a4b-gpu
+./SmartClip.app/Contents/MacOS/smartclip-cli models --download qwen4-35b-a3b-q3-gpu
+./SmartClip.app/Contents/MacOS/smartclip-cli models --remove gemma4-26b-a4b-gpu
+./SmartClip.app/Contents/MacOS/smartclip-cli models --remove-all
 
-# 2. Full end-to-end SmartClip pipeline
+# 2. Full end-to-end SmartClip pipeline (pick any supported LLM with --llm)
 ./SmartClip.app/Contents/MacOS/smartclip-cli run long_podcast.mp4 \
   --out ./shorts_out \
   --clips 3 \
   --min-sec 15 \
   --max-sec 60 \
+  --llm gemma4-26b \
   --style pop \
   --aspect 9:16
 
 # 3. Debug individual stages
 ./SmartClip.app/Contents/MacOS/smartclip-cli transcribe long_podcast.mp4 --out transcript.json --srt full.srt
-./SmartClip.app/Contents/MacOS/smartclip-cli analyze transcript.json --clips 3 --gemma 4k --out clips.json
+./SmartClip.app/Contents/MacOS/smartclip-cli analyze transcript.json --clips 3 --llm qwen4-q3 --out clips.json
 ./SmartClip.app/Contents/MacOS/smartclip-cli track long_podcast.mp4 --start 10 --end 40 --fps 2 --verbose --out track.json
 ./SmartClip.app/Contents/MacOS/smartclip-cli render long_podcast.mp4 --start 10 --end 40 --transcript transcript.json --track track.json --style pill --out short_1.mp4
 ```

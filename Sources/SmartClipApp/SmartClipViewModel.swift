@@ -35,9 +35,12 @@ public final class SmartClipViewModel: ObservableObject {
 
     // Model Cache Status
     @Published public var cachedModelIDs: Set<String> = []
+    @Published public var modelCacheLocations: [String: ModelCacheLocation] = [:]
+    @Published public var totalOwnedStorageBytes: Int64 = 0
     @Published public var isDownloadingModels: Bool = false
     @Published public var modelDownloadMessage: String = ""
     @Published public var modelDownloadProgress: Double = 0
+    @Published public var modelStatusBanner: String?
     @Published public var showSettingsSheet: Bool = false
 
     private let pipeline = SmartClipPipeline()
@@ -59,12 +62,17 @@ public final class SmartClipViewModel: ObservableObject {
 
     public func refreshModelCacheStatus() {
         var found: Set<String> = []
+        var locations: [String: ModelCacheLocation] = [:]
         for spec in SmartClipModelSpec.allSpecs {
-            if ModelRegistry.shared.isDownloaded(spec) {
+            let loc = ModelRegistry.shared.cacheLocation(for: spec)
+            locations[spec.id] = loc
+            if loc.isAvailable {
                 found.insert(spec.id)
             }
         }
         cachedModelIDs = found
+        modelCacheLocations = locations
+        totalOwnedStorageBytes = ModelRegistry.shared.totalOwnedStorageBytes()
     }
 
     // MARK: - Video Selection
@@ -267,11 +275,12 @@ public final class SmartClipViewModel: ObservableObject {
         NSWorkspace.shared.open(outputDirectory)
     }
 
-    // MARK: - Model Pre-Download
+    // MARK: - Model Pre-Download & Removal
 
     public func downloadModel(_ spec: SmartClipModelSpec) {
         guard !isDownloadingModels else { return }
         isDownloadingModels = true
+        modelStatusBanner = nil
         modelDownloadProgress = 0
         modelDownloadMessage = "Preparing \(spec.displayName)..."
 
@@ -291,11 +300,51 @@ public final class SmartClipViewModel: ObservableObject {
                 self.refreshModelCacheStatus()
                 self.isDownloadingModels = false
                 self.modelDownloadMessage = "\(spec.displayName) ready"
+                self.modelStatusBanner = "Downloaded \(spec.displayName)"
             } catch {
                 self.isDownloadingModels = false
                 self.errorMessage = error.localizedDescription
             }
         }
+    }
+
+    public func removeModel(_ spec: SmartClipModelSpec) {
+        guard !isRunning && !isDownloadingModels else { return }
+        pipeline.unloadAllModels()
+        do {
+            let freed = try ModelRegistry.shared.removeModel(spec)
+            refreshModelCacheStatus()
+            let sizeStr = ByteCountFormatter.string(fromByteCount: freed, countStyle: .file)
+            modelStatusBanner = "Removed \(spec.displayName) (freed \(sizeStr))"
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    public func clearCompiledCache(for spec: SmartClipModelSpec) {
+        guard !isRunning else { return }
+        pipeline.unloadAllModels()
+        let freed = ModelRegistry.shared.clearCompiledCache(for: spec.id)
+        refreshModelCacheStatus()
+        let sizeStr = ByteCountFormatter.string(fromByteCount: freed, countStyle: .file)
+        modelStatusBanner = "Cleared compiled cache for \(spec.displayName) (freed \(sizeStr))"
+    }
+
+    public func removeAllOwnedModels() {
+        guard !isRunning && !isDownloadingModels else { return }
+        pipeline.unloadAllModels()
+        do {
+            let freed = try ModelRegistry.shared.removeAllOwnedModels()
+            refreshModelCacheStatus()
+            let sizeStr = ByteCountFormatter.string(fromByteCount: freed, countStyle: .file)
+            modelStatusBanner = "Removed all SmartClip-owned models & caches (freed \(sizeStr))"
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    public func openModelsFolder() {
+        NSWorkspace.shared.open(ModelRegistry.shared.modelsDirURL)
     }
 
     private static func folderDateStamp() -> String {

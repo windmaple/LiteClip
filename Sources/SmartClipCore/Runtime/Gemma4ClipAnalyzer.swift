@@ -14,8 +14,10 @@ public enum Gemma4AnalyzerError: LocalizedError {
 }
 
 /// On-device viral clip discovery, virality scoring, hook generation, and keyword extraction
-/// powered by `litert-community/gemma-4-E2B-it-litert-lm` running on the Apple Neural Engine (ANE)
-/// via LiteRT-LM + Apple Core AI (with automatic Metal GPU fallback on macOS < 27).
+/// powered by LiteRT-LM models from `litert-community`:
+/// - Gemma 4 E2B (ANE via Apple Core AI, with Metal GPU fallback)
+/// - Gemma 4 26B-A4B MoE (Metal GPU, MTP speculative decoding, up to 256K context)
+/// - Qwen4 35B-A3B MoE Q2/Q3/Q4 (Metal GPU, long context)
 public final class Gemma4ClipAnalyzer: @unchecked Sendable {
     private let lock = NSLock()
     private var engineHandle: OpaquePointer?
@@ -40,10 +42,10 @@ public final class Gemma4ClipAnalyzer: @unchecked Sendable {
     }
 
     public func ensureLoaded(
-        variant: GemmaContextVariant = .ane4k,
+        option: ClipLLMOption = ModelRegistry.supportsAppleCoreAIANE ? .gemma4E2BANE4k : .gemma4E2BGPU,
         progress: (@Sendable (Double, String) -> Void)? = nil
     ) async throws -> (spec: SmartClipModelSpec, backend: HardwareBackend) {
-        let spec = ModelRegistry.shared.preferredGemmaSpec(for: variant)
+        let spec = ModelRegistry.shared.spec(for: option)
         let modelURL = try await ModelRegistry.shared.ensureModel(spec, progress: { frac, msg in
             progress?(frac * 0.75, msg)
         })
@@ -69,7 +71,8 @@ public final class Gemma4ClipAnalyzer: @unchecked Sendable {
         progress?(0.85, "Loading \(spec.displayName) on \(targetBackend.badgeLabel)...")
 
         let cacheDir = ModelRegistry.shared.cacheDir(for: spec.id).path
-        let maxTokens = useNPU ? variant.maxTokens : 8192
+        let maxTokens = option.maxTokens
+        let enableMTP = option.supportsSpeculativeDecoding
 
         let handle: OpaquePointer = try await Task.detached(priority: .userInitiated) {
             var settings: OpaquePointer?
@@ -98,8 +101,8 @@ public final class Gemma4ClipAnalyzer: @unchecked Sendable {
                 "litert_lm_engine_settings_set_max_num_tokens"
             )
 
-            // Enable MTP speculative decoding on ANE for ~2x faster decode
-            if useNPU {
+            // Enable MTP speculative decoding for supported models (Gemma 4 E2B ANE, Gemma 4 26B-A4B GPU)
+            if enableMTP {
                 var specConfig: OpaquePointer?
                 if litert_lm_speculative_decoding_config_create(&specConfig) == kLiteRtLmStatusOk,
                    let specConfig {
@@ -112,10 +115,10 @@ public final class Gemma4ClipAnalyzer: @unchecked Sendable {
             var engine: OpaquePointer?
             try Self.check(
                 litert_lm_engine_create(settings, &engine),
-                "litert_lm_engine_create(gemma4-\(backendStr))"
+                "litert_lm_engine_create(\(spec.id)-\(backendStr))"
             )
             guard let engine else {
-                throw Gemma4AnalyzerError.runtimeError("LiteRT-LM Gemma 4 engine returned NULL.")
+                throw Gemma4AnalyzerError.runtimeError("LiteRT-LM engine returned NULL for \(spec.displayName).")
             }
             return engine
         }.value
@@ -134,7 +137,10 @@ public final class Gemma4ClipAnalyzer: @unchecked Sendable {
         return (spec, targetBackend)
     }
 
-    /// Discovers top viral short clips from `transcript` using Gemma 4 on ANE (or Metal GPU fallback).
+    /// Last raw text emitted by the LLM (useful for CLI debugging and diagnosing parse fallbacks).
+    public var lastRawModelOutput: String = ""
+
+    /// Discovers top viral short clips from `transcript` using the selected on-device LiteRT-LM LLM.
     public func findViralClips(
         in transcript: TranscriptResult,
         config: PipelineConfig,
@@ -144,12 +150,11 @@ public final class Gemma4ClipAnalyzer: @unchecked Sendable {
             throw Gemma4AnalyzerError.emptyTranscript
         }
         let startClock = CFAbsoluteTimeGetCurrent()
-        let (_, backend) = try await ensureLoaded(variant: config.gemmaVariant, progress: { frac, msg in
+        let (spec, backend) = try await ensureLoaded(option: config.llmModel, progress: { frac, msg in
             progress?(frac * 0.25, msg)
         })
 
-        // Determine prompt char budget per window (conservative ~3.2 chars/token to fit prompt + output safely)
-        let maxPromptChars: Int = (config.gemmaVariant == .ane32k) ? 28_000 : 7_500
+        let maxPromptChars = config.llmModel.maxPromptChars
         let windows = Self.partitionSegmentsIntoWindows(transcript.segments, maxChars: maxPromptChars)
 
         var rawCandidates: [ViralClipCandidate] = []
@@ -160,7 +165,7 @@ public final class Gemma4ClipAnalyzer: @unchecked Sendable {
             let frac = 0.25 + 0.70 * (Double(wIdx) / Double(totalWindows))
             progress?(
                 frac,
-                "Gemma 4 (\(backend.badgeLabel)) analyzing viral moments (section \(wIdx + 1)/\(totalWindows))..."
+                "\(config.llmModel.shortName) (\(backend.badgeLabel)) analyzing viral moments (section \(wIdx + 1)/\(totalWindows))..."
             )
 
             let clipsWanted = max(1, min(config.maxClips, totalWindows == 1 ? config.maxClips : 2))
@@ -176,9 +181,11 @@ public final class Gemma4ClipAnalyzer: @unchecked Sendable {
             let rawReply = try await generate(
                 systemPrompt: systemPrompt,
                 userPrompt: userPrompt,
-                maxOutputTokens: 1024,
-                enableSpeculative: (backend == .ane)
+                maxOutputTokens: 2048,
+                enableSpeculative: config.llmModel.supportsSpeculativeDecoding,
+                useLowEffortThinking: config.llmModel.isQwen4
             )
+            self.lastRawModelOutput = rawReply
 
             let parsed = Self.parseClipCandidatesJSON(
                 rawReply,
@@ -196,7 +203,7 @@ public final class Gemma4ClipAnalyzer: @unchecked Sendable {
             maxClips: config.maxClips
         )
 
-        // If the video is very short or Gemma returned fewer valid clips than needed,
+        // If the video is very short or the model returned fewer valid clips than needed,
         // guarantee at least 1 well-framed clip covering the strongest spoken segment.
         if finalClips.isEmpty {
             finalClips = [
@@ -219,7 +226,7 @@ public final class Gemma4ClipAnalyzer: @unchecked Sendable {
         }
 
         let elapsed = CFAbsoluteTimeGetCurrent() - startClock
-        progress?(1.0, String(format: "Found %d viral clips via Gemma 4 (%@) in %.1fs", finalClips.count, backend.badgeLabel, elapsed))
+        progress?(1.0, String(format: "Found %d viral clips via %@ (%@) in %.1fs", finalClips.count, spec.displayName, backend.badgeLabel, elapsed))
         return (finalClips, backend, elapsed)
     }
 
@@ -229,14 +236,16 @@ public final class Gemma4ClipAnalyzer: @unchecked Sendable {
         systemPrompt: String,
         userPrompt: String,
         maxOutputTokens: Int = 1024,
-        enableSpeculative: Bool = true
+        enableSpeculative: Bool = true,
+        useLowEffortThinking: Bool = false
     ) async throws -> String {
         try await Task.detached(priority: .userInitiated) { [self] in
             try self.generateSync(
                 systemPrompt: systemPrompt,
                 userPrompt: userPrompt,
                 maxOutputTokens: maxOutputTokens,
-                enableSpeculative: enableSpeculative
+                enableSpeculative: enableSpeculative,
+                useLowEffortThinking: useLowEffortThinking
             )
         }.value
     }
@@ -245,7 +254,8 @@ public final class Gemma4ClipAnalyzer: @unchecked Sendable {
         systemPrompt: String,
         userPrompt: String,
         maxOutputTokens: Int,
-        enableSpeculative: Bool
+        enableSpeculative: Bool,
+        useLowEffortThinking: Bool
     ) throws -> String {
         lock.lock()
         defer { lock.unlock() }
@@ -296,12 +306,23 @@ public final class Gemma4ClipAnalyzer: @unchecked Sendable {
             "litert_lm_conversation_config_set_system_message"
         )
 
+        // For Qwen4 (a thinking-native MoE model), `reasoning_effort: "low"` with a capped thinking budget
+        // prevents long-transcript key-echo loops while keeping latency fast.
+        // For Gemma 4, thinking is disabled for fastest direct JSON output.
+        let extraContextJSON = try Self.serializeJSON(
+            useLowEffortThinking
+                ? ["enable_thinking": true, "reasoning_effort": "low"]
+                : ["enable_thinking": false, "reasoning_effort": "off"]
+        )
+        _ = litert_lm_conversation_config_set_extra_context(convConfig, extraContextJSON)
+
+        let thinkingBudget: Int32 = useLowEffortThinking ? 512 : 0
         var thinkingConfig: OpaquePointer?
         if litert_lm_thinking_config_create(&thinkingConfig) == kLiteRtLmStatusOk,
            let thinkingConfig {
             defer { litert_lm_thinking_config_delete(thinkingConfig) }
-            _ = litert_lm_thinking_config_set_enable_thinking(thinkingConfig, false)
-            _ = litert_lm_thinking_config_set_thinking_token_budget(thinkingConfig, 0)
+            _ = litert_lm_thinking_config_set_enable_thinking(thinkingConfig, useLowEffortThinking)
+            _ = litert_lm_thinking_config_set_thinking_token_budget(thinkingConfig, thinkingBudget)
             _ = litert_lm_conversation_config_set_thinking_config(convConfig, thinkingConfig)
         }
 
@@ -325,8 +346,8 @@ public final class Gemma4ClipAnalyzer: @unchecked Sendable {
         if litert_lm_thinking_config_create(&thinkingConfig) == kLiteRtLmStatusOk,
            let thinkingConfig {
             defer { litert_lm_thinking_config_delete(thinkingConfig) }
-            _ = litert_lm_thinking_config_set_enable_thinking(thinkingConfig, false)
-            _ = litert_lm_thinking_config_set_thinking_token_budget(thinkingConfig, 0)
+            _ = litert_lm_thinking_config_set_enable_thinking(thinkingConfig, useLowEffortThinking)
+            _ = litert_lm_thinking_config_set_thinking_token_budget(thinkingConfig, thinkingBudget)
             _ = litert_lm_conversation_optional_args_set_thinking_config(optionalArgs, thinkingConfig)
         }
 
@@ -337,7 +358,7 @@ public final class Gemma4ClipAnalyzer: @unchecked Sendable {
 
         var responsePtr: OpaquePointer?
         try Self.check(
-            litert_lm_conversation_send_message(conversation, userJSON, nil, optionalArgs, &responsePtr),
+            litert_lm_conversation_send_message(conversation, userJSON, extraContextJSON, optionalArgs, &responsePtr),
             "litert_lm_conversation_send_message"
         )
         guard let responsePtr else { throw Gemma4AnalyzerError.runtimeError("Null response.") }
@@ -368,20 +389,26 @@ public final class Gemma4ClipAnalyzer: @unchecked Sendable {
 
         let system = """
         You are an expert viral short-form video editor specializing in YouTube Shorts, TikTok, and Instagram Reels.
-        Analyze the timestamped transcript and select the most compelling, self-contained viral short clips.
-        Output ONLY a valid JSON array with no markdown fences and no extra commentary.
-        Each object in the JSON array MUST contain:
-        - "start": number (start timestamp in seconds, matching a transcript segment start)
-        - "end": number (end timestamp in seconds, matching a transcript segment end, duration between \(Int(effectiveMin))s and \(Int(effectiveMax))s)
-        - "title": string (catchy viral title, <= 55 chars, same language as the transcript)
-        - "hook": string (punchy 1-sentence opening hook)
-        - "reason": string (brief explanation of why viewers will watch to the end and share)
-        - "score": integer 0-100 (overall virality score)
-        - "hook_score": integer 0-100
-        - "flow_score": integer 0-100
-        - "engagement_score": integer 0-100
-        - "shareability_score": integer 0-100
-        - "keywords": array of 3-5 impactful single words from that clip to highlight in bold color captions
+        Read the timestamped transcript and select ONLY the top \(clipsWanted) most compelling, self-contained viral short clips.
+        Do NOT echo or list all transcript segments. Return ONLY a valid JSON array of \(clipsWanted) clip object(s), with no markdown fences and no extra text.
+        Each clip must span between \(Int(effectiveMin)) and \(Int(effectiveMax)) seconds (combining multiple consecutive transcript lines into one complete story or insight).
+
+        Required JSON array format:
+        [
+          {
+            "start": 120.5,
+            "end": 158.0,
+            "title": "Catchy viral title (<= 55 chars, same language as transcript)",
+            "hook": "Punchy 1-sentence opening hook",
+            "reason": "Brief explanation of why viewers will watch to the end and share",
+            "score": 92,
+            "hook_score": 95,
+            "flow_score": 90,
+            "engagement_score": 91,
+            "shareability_score": 92,
+            "keywords": ["word1", "word2", "word3"]
+          }
+        ]
         """
 
         var lines: [String] = []
@@ -389,18 +416,18 @@ public final class Gemma4ClipAnalyzer: @unchecked Sendable {
         for seg in segments {
             let s = String(format: "%.1f", seg.startTime)
             let e = String(format: "%.1f", seg.endTime)
-            lines.append("[\(s)-\(e)] \(seg.text)")
+            lines.append("\(s)s-\(e)s | \(seg.text)")
         }
 
         var userParts: [String] = [
-            "Select up to \(clipsWanted) non-overlapping viral short clip(s) between \(Int(effectiveMin))s and \(Int(effectiveMax))s long (video total: \(String(format: "%.1f", videoDuration))s)."
+            "Select up to \(clipsWanted) non-overlapping viral short clip(s), each \(Int(effectiveMin))s to \(Int(effectiveMax))s long (video total: \(String(format: "%.1f", videoDuration))s). Output ONLY the JSON array of selected clips."
         ]
         let focus = customFocus.trimmingCharacters(in: .whitespacesAndNewlines)
         if !focus.isEmpty {
             userParts.append("Editorial focus: \(focus)")
         }
         userParts.append("Transcript:\n" + lines.joined(separator: "\n"))
-        userParts.append("Return ONLY the JSON array:")
+        userParts.append("JSON array of the top \(clipsWanted) viral clip(s):")
 
         return (system, userParts.joined(separator: "\n\n"))
     }
@@ -446,21 +473,12 @@ public final class Gemma4ClipAnalyzer: @unchecked Sendable {
             }
         }
 
-        // Extract JSON array [...] (or wrap single {...} object into an array)
-        var jsonString: String?
-        if let start = cleaned.firstIndex(of: "["),
-           let end = cleaned.lastIndex(of: "]"),
-           start <= end {
-            jsonString = String(cleaned[start...end])
-        } else if let start = cleaned.firstIndex(of: "{"),
-                  let end = cleaned.lastIndex(of: "}"),
-                  start <= end {
-            jsonString = "[\(cleaned[start...end])]"
-        }
-
-        guard let slice = jsonString,
-              let data = slice.data(using: .utf8),
-              let rawArray = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] else {
+        // Extract clip dictionary array robustly:
+        // 1) Top-level JSON array [...]
+        // 2) Wrapped object {"clips": [...]} / {"highlights": [...]} / single clip object {...}
+        // 3) Truncated array salvage (extract all complete {...} objects if output hit token cap)
+        let rawArray: [[String: Any]] = Self.extractClipDictionaries(from: cleaned)
+        guard !rawArray.isEmpty else {
             return []
         }
 
@@ -589,6 +607,75 @@ public final class Gemma4ClipAnalyzer: @unchecked Sendable {
             nextID += 1
         }
         return result
+    }
+
+    private static func extractClipDictionaries(from cleaned: String) -> [[String: Any]] {
+        // 1. Direct JSON array [...]
+        if let start = cleaned.firstIndex(of: "["),
+           let end = cleaned.lastIndex(of: "]"),
+           start <= end,
+           let data = String(cleaned[start...end]).data(using: .utf8),
+           let arr = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]],
+           !arr.isEmpty {
+            return arr
+        }
+
+        // 2. Wrapped object {"clips": [...]} or single clip object {...}
+        if let start = cleaned.firstIndex(of: "{"),
+           let end = cleaned.lastIndex(of: "}"),
+           start <= end,
+           let data = String(cleaned[start...end]).data(using: .utf8),
+           let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+            for key in ["clips", "highlights", "results", "shorts", "items"] {
+                if let nested = obj[key] as? [[String: Any]], !nested.isEmpty {
+                    return nested
+                }
+            }
+            if obj["start"] != nil || obj["start_time"] != nil {
+                return [obj]
+            }
+        }
+
+        // 3. Salvage complete top-level {...} objects even if the trailing array bracket was truncated
+        var salvaged: [[String: Any]] = []
+        var depth = 0
+        var inString = false
+        var escaped = false
+        var objStart: String.Index?
+
+        for idx in cleaned.indices {
+            let ch = cleaned[idx]
+            if inString {
+                if escaped {
+                    escaped = false
+                } else if ch == "\\" {
+                    escaped = true
+                } else if ch == "\"" {
+                    inString = false
+                }
+                continue
+            }
+            if ch == "\"" {
+                inString = true
+            } else if ch == "{" {
+                if depth == 0 { objStart = idx }
+                depth += 1
+            } else if ch == "}" {
+                if depth > 0 {
+                    depth -= 1
+                    if depth == 0, let s = objStart {
+                        let slice = String(cleaned[s...idx])
+                        if let data = slice.data(using: .utf8),
+                           let dict = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                           (dict["start"] != nil || dict["start_time"] != nil) {
+                            salvaged.append(dict)
+                        }
+                        objStart = nil
+                    }
+                }
+            }
+        }
+        return salvaged
     }
 
     private static func makeFallbackClip(

@@ -186,7 +186,7 @@ struct ContentView: View {
                         Text(vm.isRunning ? "Analyzing your video on-device..." : "No clips generated yet")
                             .font(.subheadline.weight(.semibold))
                             .foregroundColor(.white.opacity(0.65))
-                        Text("Qwen3-ASR (GPU) -> Gemma 4 (ANE) -> RF-DETR (ANE)")
+                        Text("Qwen3-ASR (GPU) -> \(vm.config.llmModel.shortName) (\(vm.config.llmModel.preferredBackend.badgeLabel)) -> RF-DETR (ANE)")
                             .font(.caption)
                             .foregroundColor(.white.opacity(0.4))
                             .multilineTextAlignment(.center)
@@ -347,10 +347,10 @@ struct ContentView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 18) {
                 if let clip = vm.selectedClip {
-                    // AI Insight Card (Gemma 4 ANE)
+                    // AI Insight Card
                     VStack(alignment: .leading, spacing: 8) {
                         HStack {
-                            Label("Gemma 4 Virality Analysis", systemImage: "sparkles")
+                            Label("\(vm.config.llmModel.shortName) Virality Analysis", systemImage: "sparkles")
                                 .font(.system(size: 12, weight: .bold))
                                 .foregroundColor(Color(red: 0.24, green: 0.96, blue: 0.49))
                             Spacer()
@@ -559,9 +559,9 @@ struct ContentView: View {
                             .font(.headline)
                             .foregroundColor(.white)
                         Stepper("Max Viral Clips: \(vm.config.maxClips)", value: $vm.config.maxClips, in: 1...8)
-                        Picker("Gemma 4 Context", selection: $vm.config.gemmaVariant) {
-                            ForEach(GemmaContextVariant.allCases) { v in
-                                Text(v.displayName).tag(v)
+                        Picker("Clip LLM", selection: $vm.config.llmModel) {
+                            ForEach(ClipLLMOption.allCases) { opt in
+                                Text(opt.displayName).tag(opt)
                             }
                         }
                         Toggle("AI Active-Speaker Reframe", isOn: $vm.config.enableAutoReframe)

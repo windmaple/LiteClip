@@ -58,11 +58,12 @@ public final class DynamicSubtitleRenderer: @unchecked Sendable {
     ) {
         self.style = style
         self.renderSize = renderSize
-        self.highlightKeywords = Set(
-            highlightKeywords
-                .map { Self.normalizeWord($0) }
-                .filter { $0.count >= 2 }
-        )
+        let stopWords: Set<String> = ["the", "and", "for", "with", "that", "this", "from", "your", "you", "are", "was", "not", "its"]
+        let expandedKeywords = highlightKeywords
+            .flatMap { $0.components(separatedBy: .whitespacesAndNewlines) }
+            .map { Self.normalizeWord($0) }
+            .filter { $0.count >= 3 && !stopWords.contains($0) }
+        self.highlightKeywords = Set(expandedKeywords)
         self.chunks = Self.buildChunks(from: segments, style: style)
     }
 

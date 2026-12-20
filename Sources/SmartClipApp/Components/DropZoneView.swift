@@ -28,13 +28,18 @@ struct DropZoneView: View {
 
             // Hardware Stack Pills
             HStack(spacing: 10) {
-                hardwarePill(
-                    icon: "cpu.fill",
-                    title: "Gemma 4 E2B",
-                    subtitle: "Viral Clips",
-                    backend: ModelRegistry.supportsAppleCoreAIANE ? "ANE" : "Metal GPU",
-                    accent: Color(red: 0.24, green: 0.96, blue: 0.49)
-                )
+                Button(action: { vm.showSettingsSheet = true }) {
+                    hardwarePill(
+                        icon: "cpu.fill",
+                        title: vm.config.llmModel.shortName,
+                        subtitle: "Viral Clips",
+                        backend: vm.config.llmModel.preferredBackend.badgeLabel,
+                        accent: vm.config.llmModel.preferredBackend == .ane
+                            ? Color(red: 0.24, green: 0.96, blue: 0.49)
+                            : Color(red: 0.68, green: 0.46, blue: 0.99)
+                    )
+                }
+                .buttonStyle(.plain)
                 hardwarePill(
                     icon: "viewfinder",
                     title: "RF-DETR Nano",
@@ -145,7 +150,7 @@ struct DropZoneView: View {
                 HStack(spacing: 8) {
                     Image(systemName: "wand.and.stars")
                         .foregroundColor(.white.opacity(0.5))
-                    TextField("Optional Gemma 4 focus (e.g. 'Pick funny moments or bold AI predictions')", text: $vm.config.customFocusPrompt)
+                    TextField("Optional LLM focus (e.g. 'Pick funny moments or bold AI predictions')", text: $vm.config.customFocusPrompt)
                         .textFieldStyle(.plain)
                         .font(.system(size: 12.5))
                         .foregroundColor(.white)

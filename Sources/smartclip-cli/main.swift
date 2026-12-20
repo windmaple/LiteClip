@@ -41,11 +41,47 @@ struct SmartClipCLI {
     // MARK: - Subcommands
 
     private static func handleModels(_ args: [String]) async throws {
-        let downloadAll = args.contains("--download-all") || args.contains("--download")
+        let downloadAll = args.contains("--download-all")
+        let downloadOneID = flagValue(args, "--download")
+        let removeOneID = flagValue(args, "--remove") ?? flagValue(args, "--delete")
+        let removeAll = args.contains("--remove-all") || args.contains("--delete-all")
+
         let aneOK = ModelRegistry.supportsAppleCoreAIANE
         print("SmartClip LiteRT Model Registry")
         print("macOS Apple Core AI ANE: \(aneOK ? "AVAILABLE" : "UNAVAILABLE (using Metal GPU fallback)")")
-        print("Cache root: \(ModelRegistry.shared.rootURL.path)\n")
+        print("Cache root: \(ModelRegistry.shared.rootURL.path)")
+
+        if let removeID = removeOneID {
+            guard let spec = SmartClipModelSpec.spec(withID: removeID) else {
+                throw CLIError("Unknown model ID '\(removeID)'. Run `smartclip-cli models` to list valid IDs.")
+            }
+            let freed = try ModelRegistry.shared.removeModel(spec)
+            let formatted = ByteCountFormatter.string(fromByteCount: freed, countStyle: .file)
+            print("\nRemoved \(spec.displayName) (freed \(formatted)).")
+        }
+
+        if removeAll {
+            let freed = try ModelRegistry.shared.removeAllOwnedModels()
+            let formatted = ByteCountFormatter.string(fromByteCount: freed, countStyle: .file)
+            print("\nRemoved all SmartClip-owned downloaded models & caches (freed \(formatted)).")
+        }
+
+        if let dlID = downloadOneID {
+            guard let spec = SmartClipModelSpec.spec(withID: dlID) else {
+                throw CLIError("Unknown model ID '\(dlID)'. Run `smartclip-cli models` to list valid IDs.")
+            }
+            if spec.preferredBackend == .ane && aneOK {
+                _ = try await LiteRTDispatchManager.shared.ensureAppleCoreAIDispatchDirectory { msg in
+                    print("  [dispatch] \(msg)")
+                }
+            }
+            let url = try await ModelRegistry.shared.ensureModel(spec) { frac, msg in
+                if Int(frac * 100) % 10 == 0 || frac >= 1.0 {
+                    print(String(format: "  [%@] %3.0f%% %@", spec.preferredBackend.badgeLabel, frac * 100, msg))
+                }
+            }
+            print("  Ready: \(spec.displayName) -> \(url.path)")
+        }
 
         if downloadAll {
             if aneOK {
@@ -62,17 +98,29 @@ struct SmartClipCLI {
                 }
                 print("  Ready: \(spec.displayName) -> \(url.path)")
             }
-            print("")
         }
 
-        print("Default Stack (ANE-first, GPU fallback):")
-        for spec in SmartClipModelSpec.defaultStack {
-            let local = ModelRegistry.shared.localModelURL(for: spec)
-            let status = local != nil ? "CACHED" : "NOT DOWNLOADED"
-            print("  - [\(spec.preferredBackend.badgeLabel)] \(spec.displayName) (\(spec.formattedSize)) [\(status)]")
+        let ownedBytes = ModelRegistry.shared.totalOwnedStorageBytes()
+        print("SmartClip owned disk usage: \(ByteCountFormatter.string(fromByteCount: ownedBytes, countStyle: .file))\n")
+
+        print("All Supported Models (litert-community):")
+        for spec in SmartClipModelSpec.allSpecs {
+            let loc = ModelRegistry.shared.cacheLocation(for: spec)
+            let status: String
+            switch loc {
+            case .notDownloaded:
+                status = "NOT DOWNLOADED"
+            case .smartClipOwned(_, let mBytes, let cBytes):
+                let totalStr = ByteCountFormatter.string(fromByteCount: mBytes + cBytes, countStyle: .file)
+                status = "CACHED (SmartClip · \(totalStr))"
+            case .sharedExternal(_, _, let cBytes, let app):
+                let cacheNote = cBytes > 0 ? " + \(ByteCountFormatter.string(fromByteCount: cBytes, countStyle: .file)) cache" : ""
+                status = "SHARED (\(app)\(cacheNote))"
+            }
+            print("  - [\(spec.preferredBackend.badgeLabel)] \(spec.id)  |  \(spec.displayName) (\(spec.formattedSize)) [\(status)]")
             print("    Repo: https://huggingface.co/\(spec.repoID) (\(spec.fileName))")
-            if let local {
-                print("    Path: \(local.path)")
+            if let path = loc.fileURL?.path {
+                print("    Path: \(path)")
             }
         }
     }
@@ -115,7 +163,7 @@ struct SmartClipCLI {
 
     private static func handleAnalyze(_ args: [String]) async throws {
         guard let transcriptPath = positionalArg(args, index: 0) else {
-            throw CLIError("Usage: smartclip-cli analyze <transcript.json> [--clips 3] [--min-sec 15] [--max-sec 60] [--gemma 4k|32k] [--focus <text>] [--out clips.json]")
+            throw CLIError("Usage: smartclip-cli analyze <transcript.json> [--clips 3] [--min-sec 15] [--max-sec 60] [--llm <id>] [--focus <text>] [--out clips.json]")
         }
         let data = try Data(contentsOf: URL(fileURLWithPath: transcriptPath))
         let transcript = try JSONDecoder().decode(TranscriptResult.self, from: data)
@@ -124,18 +172,27 @@ struct SmartClipCLI {
         if let n = flagValue(args, "--clips").flatMap(Int.init) { config.maxClips = n }
         if let v = flagValue(args, "--min-sec").flatMap(Double.init) { config.minClipSeconds = v }
         if let v = flagValue(args, "--max-sec").flatMap(Double.init) { config.maxClipSeconds = v }
-        if let g = flagValue(args, "--gemma"), let variant = GemmaContextVariant(rawValue: g) {
-            config.gemmaVariant = variant
+        if let rawLLM = flagValue(args, "--llm") ?? flagValue(args, "--gemma") {
+            guard let parsed = ClipLLMOption.parseCLI(rawLLM) else {
+                throw CLIError("Unknown LLM '\(rawLLM)'. Supported: 4k, 32k, e2b-gpu, gemma4-26b, qwen4-q2, qwen4-q3, qwen4-q4")
+            }
+            config.llmModel = parsed
         }
         if let focus = flagValue(args, "--focus") { config.customFocusPrompt = focus }
 
         let analyzer = Gemma4ClipAnalyzer()
         let (clips, backend, elapsed) = try await analyzer.findViralClips(in: transcript, config: config) { frac, msg in
-            fputs(String(format: "\r[Gemma 4 %3.0f%%] %@", frac * 100, msg), stderr)
+            fputs(String(format: "\r[LLM %3.0f%%] %@", frac * 100, msg), stderr)
         }
         fputs("\n", stderr)
 
-        print(String(format: "Gemma 4 (%@) found %d viral clip(s) in %.1fs:\n", backend.badgeLabel, clips.count, elapsed))
+        if args.contains("--verbose") {
+            print("--- RAW LLM OUTPUT (\(analyzer.lastRawModelOutput.count) chars) ---")
+            print(analyzer.lastRawModelOutput)
+            print("--- END RAW LLM OUTPUT ---\n")
+        }
+
+        print(String(format: "%@ (%@) found %d viral clip(s) in %.1fs:\n", config.llmModel.displayName, backend.badgeLabel, clips.count, elapsed))
         for clip in clips {
             print("  #\(clip.rank) [Score \(clip.score)/100] \(clip.title)")
             print("     Range: \(clip.formattedRange) (\(clip.formattedDuration))")
@@ -256,7 +313,7 @@ struct SmartClipCLI {
 
     private static func handleRun(_ args: [String]) async throws {
         guard let videoPath = positionalArg(args, index: 0) else {
-            throw CLIError("Usage: smartclip-cli run <video> [--out <dir>] [--clips 3] [--min-sec 15] [--max-sec 60] [--style pop|pill|neon|minimal] [--aspect 9:16] [--gemma 4k|32k] [--focus <text>] [--no-reframe]")
+            throw CLIError("Usage: smartclip-cli run <video> [--out <dir>] [--clips 3] [--min-sec 15] [--max-sec 60] [--style pop|pill|neon|minimal] [--aspect 9:16] [--llm <id>] [--focus <text>] [--no-reframe]")
         }
         let videoURL = URL(fileURLWithPath: videoPath)
         let outDirURL: URL
@@ -273,7 +330,12 @@ struct SmartClipCLI {
         if let v = flagValue(args, "--max-sec").flatMap(Double.init) { config.maxClipSeconds = v }
         if let s = flagValue(args, "--style"), let st = SubtitleStyle(rawValue: s) { config.subtitleStyle = st }
         if let a = flagValue(args, "--aspect"), let ar = AspectRatioPreset(rawValue: a) { config.aspectRatio = ar }
-        if let g = flagValue(args, "--gemma"), let gv = GemmaContextVariant(rawValue: g) { config.gemmaVariant = gv }
+        if let rawLLM = flagValue(args, "--llm") ?? flagValue(args, "--gemma") {
+            guard let parsed = ClipLLMOption.parseCLI(rawLLM) else {
+                throw CLIError("Unknown LLM '\(rawLLM)'. Supported: 4k, 32k, e2b-gpu, gemma4-26b, qwen4-q2, qwen4-q3, qwen4-q4")
+            }
+            config.llmModel = parsed
+        }
         if let f = flagValue(args, "--focus") { config.customFocusPrompt = f }
         if let fps = flagValue(args, "--fps").flatMap(Double.init) { config.reframeSampleFPS = fps }
         if args.contains("--no-reframe") { config.enableAutoReframe = false }
@@ -318,8 +380,8 @@ struct SmartClipCLI {
         var i = 0
         let valueFlags: Set<String> = [
             "--out", "--srt", "--clips", "--min-sec", "--max-sec", "--style",
-            "--aspect", "--gemma", "--focus", "--start", "--end", "--fps",
-            "--transcript", "--track", "--keywords"
+            "--aspect", "--gemma", "--llm", "--focus", "--start", "--end", "--fps",
+            "--transcript", "--track", "--keywords", "--download", "--remove", "--delete"
         ]
         while i < args.count {
             let a = args[i]
@@ -355,12 +417,18 @@ struct SmartClipCLI {
         SmartClip CLI - On-device AI short video generator powered by LiteRT (ANE + Metal GPU)
 
         Usage:
-          smartclip-cli run <video> [options]          Full pipeline: transcribe -> Gemma 4 clips -> RF-DETR reframe -> render shorts
-          smartclip-cli models [--download-all]        List or download LiteRT models from huggingface.co/litert-community
+          smartclip-cli run <video> [options]          Full pipeline: transcribe -> LLM clips -> RF-DETR reframe -> render shorts
+          smartclip-cli models [options]               List, download, or remove LiteRT models
           smartclip-cli transcribe <video> [options]   Debug Stage 1: Qwen3-ASR 1.7B (Metal GPU)
-          smartclip-cli analyze <transcript.json>      Debug Stage 2: Gemma 4 E2B (ANE) viral clip finder
+          smartclip-cli analyze <transcript.json>      Debug Stage 2: Gemma 4 / Qwen4 viral clip finder
           smartclip-cli track <video> [options]        Debug Stage 3: RF-DETR Nano 320 (ANE) active speaker reframing
           smartclip-cli render <video> [options]       Debug Stage 4: 9:16 crop + dynamic subtitle burn-in
+
+        Model management (`smartclip-cli models`):
+          --download-all         Download default ANE-first model stack
+          --download <model_id>  Download a specific model (e.g. gemma4-26b-a4b-gpu, qwen4-35b-a3b-q3-gpu)
+          --remove <model_id>    Remove a SmartClip-downloaded model and its compiled cache
+          --remove-all           Remove all SmartClip-owned downloaded models and caches
 
         Common options for `run`:
           --out <dir>            Output directory for finished shorts and manifest.json
@@ -369,8 +437,8 @@ struct SmartClipCLI {
           --max-sec <sec>        Max clip duration in seconds (default: 60)
           --style <style>        Dynamic subtitle style: pop | pill | neon | minimal (default: pop)
           --aspect <ratio>       Output aspect: 9:16 | 4:5 | 1:1 | original (default: 9:16)
-          --gemma <4k|32k>       Gemma 4 ANE context variant (default: 4k)
-          --focus <text>         Optional editorial instructions for Gemma 4
+          --llm <id>             LLM for clip selection: 4k | 32k | e2b-gpu | gemma4-26b | qwen4-q2 | qwen4-q3 | qwen4-q4
+          --focus <text>         Optional editorial instructions for the LLM
           --no-reframe           Skip RF-DETR active speaker tracking (center crop)
           --fps <n>              Frame sampling rate for RF-DETR tracking (default: 2.0)
         """)

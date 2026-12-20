@@ -6,6 +6,42 @@ public enum SmartClipModelRole: String, Codable, Sendable {
     case asr = "ASR (Speech Transcription)"
 }
 
+public enum ModelCacheLocation: Equatable, Sendable {
+    case notDownloaded
+    case smartClipOwned(url: URL, modelBytes: Int64, cacheBytes: Int64)
+    case sharedExternal(url: URL, modelBytes: Int64, cacheBytes: Int64, sourceApp: String)
+
+    public var isAvailable: Bool {
+        switch self {
+        case .notDownloaded: return false
+        case .smartClipOwned, .sharedExternal: return true
+        }
+    }
+
+    public var isRemovableBySmartClip: Bool {
+        switch self {
+        case .smartClipOwned: return true
+        case .sharedExternal(_, _, let cacheBytes, _): return cacheBytes > 0
+        case .notDownloaded: return false
+        }
+    }
+
+    public var fileURL: URL? {
+        switch self {
+        case .notDownloaded: return nil
+        case .smartClipOwned(let url, _, _), .sharedExternal(let url, _, _, _): return url
+        }
+    }
+
+    public var smartClipOwnedBytes: Int64 {
+        switch self {
+        case .smartClipOwned(_, let m, let c): return m + c
+        case .sharedExternal(_, _, let c, _): return c
+        case .notDownloaded: return 0
+        }
+    }
+}
+
 public struct SmartClipModelSpec: Identifiable, Hashable, Sendable {
     public let id: String
     public let displayName: String
@@ -24,6 +60,8 @@ public struct SmartClipModelSpec: Identifiable, Hashable, Sendable {
     public var formattedSize: String {
         ByteCountFormatter.string(fromByteCount: estimatedBytes, countStyle: .file)
     }
+
+    // MARK: - LLMs (ANE prioritized, GPU for large MoE / fallback)
 
     public static let gemma4E2BANE4k = SmartClipModelSpec(
         id: "gemma4-e2b-ane-4k",
@@ -61,6 +99,56 @@ public struct SmartClipModelSpec: Identifiable, Hashable, Sendable {
         notes: "Metal GPU fallback when Apple Core AI ANE is unavailable"
     )
 
+    public static let gemma4_26B_A4B_GPU = SmartClipModelSpec(
+        id: "gemma4-26b-a4b-gpu",
+        displayName: "Gemma 4 26B-A4B (Metal GPU)",
+        role: .llm,
+        repoID: "litert-community/gemma-4-26B-A4B-it-litert-lm",
+        fileName: "gemma-4-26B-A4B-it-gpu.litertlm",
+        preferredBackend: .gpu,
+        estimatedBytes: 16_655_429_236,
+        minimumMacOSMajor: 15,
+        notes: "Gemma 4 26B MoE (4B active) on Metal GPU with MTP speculative decoding & up to 256K context (24GB+ Mac)"
+    )
+
+    public static let qwen4_35B_A3B_Q2_GPU = SmartClipModelSpec(
+        id: "qwen4-35b-a3b-q2-gpu",
+        displayName: "Qwen4 35B-A3B Q2 (Metal GPU)",
+        role: .llm,
+        repoID: "litert-community/Qwen4-35B-A3B",
+        fileName: "qwen4-35b-a3b-q2.litertlm",
+        preferredBackend: .gpu,
+        estimatedBytes: 21_993_537_536,
+        minimumMacOSMajor: 15,
+        notes: "Compact Q2 (~10 GiB GPU VRAM, demand-paged PLE) for 16GB+ Apple Silicon Macs"
+    )
+
+    public static let qwen4_35B_A3B_Q3_GPU = SmartClipModelSpec(
+        id: "qwen4-35b-a3b-q3-gpu",
+        displayName: "Qwen4 35B-A3B Q3 (Metal GPU)",
+        role: .llm,
+        repoID: "litert-community/Qwen4-35B-A3B",
+        fileName: "qwen4-35b-a3b-q3.litertlm",
+        preferredBackend: .gpu,
+        estimatedBytes: 26_758_283_264,
+        minimumMacOSMajor: 15,
+        notes: "Balanced Q3 (~14.1 GiB GPU VRAM) with long context for 24GB+ Apple Silicon Macs"
+    )
+
+    public static let qwen4_35B_A3B_Q4_GPU = SmartClipModelSpec(
+        id: "qwen4-35b-a3b-q4-gpu",
+        displayName: "Qwen4 35B-A3B Q4 (Metal GPU)",
+        role: .llm,
+        repoID: "litert-community/Qwen4-35B-A3B",
+        fileName: "qwen4-35b-a3b.litertlm",
+        preferredBackend: .gpu,
+        estimatedBytes: 29_401_530_368,
+        minimumMacOSMajor: 15,
+        notes: "Highest-quality Q4 (~16.9 GiB GPU VRAM) with long context for 32GB+ Apple Silicon Macs"
+    )
+
+    // MARK: - Vision (ANE prioritized)
+
     public static let rfdetrNanoANE = SmartClipModelSpec(
         id: "rfdetr-nano-ane",
         displayName: "RF-DETR Nano 320 (ANE)",
@@ -84,6 +172,8 @@ public struct SmartClipModelSpec: Identifiable, Hashable, Sendable {
         minimumMacOSMajor: 15,
         notes: "Metal GPU fallback person detector for 9:16 active speaker reframing"
     )
+
+    // MARK: - ASR (Metal GPU - ANE N/A on litert-community)
 
     public static let qwen3ASR17BGPU = SmartClipModelSpec(
         id: "qwen3-asr-1.7b-gpu",
@@ -110,19 +200,37 @@ public struct SmartClipModelSpec: Identifiable, Hashable, Sendable {
         .gemma4E2BANE4k,
         .gemma4E2BANE32k,
         .gemma4E2BGPU,
+        .gemma4_26B_A4B_GPU,
+        .qwen4_35B_A3B_Q2_GPU,
+        .qwen4_35B_A3B_Q3_GPU,
+        .qwen4_35B_A3B_Q4_GPU,
         .rfdetrNanoANE,
         .rfdetrNanoGPU,
         .qwen3ASR17BGPU
     ]
+
+    public static func spec(withID rawID: String) -> SmartClipModelSpec? {
+        let key = rawID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if let direct = allSpecs.first(where: { $0.id.lowercased() == key }) {
+            return direct
+        }
+        if let llm = ClipLLMOption.parseCLI(key) {
+            return allSpecs.first(where: { $0.id == llm.rawValue })
+        }
+        return nil
+    }
 }
 
 public enum ModelRegistryError: LocalizedError {
     case downloadFailed(String)
+    case modelNotOwnedBySmartClip(String)
 
     public var errorDescription: String? {
         switch self {
         case .downloadFailed(let detail):
             return "Model download failed: \(detail)"
+        case .modelNotOwnedBySmartClip(let detail):
+            return detail
         }
     }
 }
@@ -138,7 +246,7 @@ public final class ModelRegistry: @unchecked Sendable {
 
     /// Optional read-only shared cache directories (e.g. sibling WhisperSub app cache)
     /// so identical `litert-community` weights are not downloaded twice on the same Mac.
-    private let sharedReadOnlyModelDirs: [URL]
+    private let sharedReadOnlySources: [(appName: String, modelsDir: URL)]
 
     public static var supportsAppleCoreAIANE: Bool {
         ProcessInfo.processInfo.operatingSystemVersion.majorVersion >= 27
@@ -159,7 +267,7 @@ public final class ModelRegistry: @unchecked Sendable {
         let whisperSubModels = appSupport
             .appendingPathComponent("WhisperSub", isDirectory: true)
             .appendingPathComponent("models", isDirectory: true)
-        self.sharedReadOnlyModelDirs = [whisperSubModels]
+        self.sharedReadOnlySources = [("WhisperSub", whisperSubModels)]
 
         try? FileManager.default.createDirectory(at: modelsDirURL, withIntermediateDirectories: true)
         try? FileManager.default.createDirectory(at: cacheDirURL, withIntermediateDirectories: true)
@@ -173,11 +281,22 @@ public final class ModelRegistry: @unchecked Sendable {
         return dir
     }
 
-    public func preferredGemmaSpec(for variant: GemmaContextVariant) -> SmartClipModelSpec {
-        guard Self.supportsAppleCoreAIANE else { return .gemma4E2BGPU }
-        switch variant {
-        case .ane4k: return .gemma4E2BANE4k
-        case .ane32k: return .gemma4E2BANE32k
+    public func spec(for option: ClipLLMOption) -> SmartClipModelSpec {
+        switch option {
+        case .gemma4E2BANE4k:
+            return Self.supportsAppleCoreAIANE ? .gemma4E2BANE4k : .gemma4E2BGPU
+        case .gemma4E2BANE32k:
+            return Self.supportsAppleCoreAIANE ? .gemma4E2BANE32k : .gemma4E2BGPU
+        case .gemma4E2BGPU:
+            return .gemma4E2BGPU
+        case .gemma4_26B_A4B_GPU:
+            return .gemma4_26B_A4B_GPU
+        case .qwen4_35B_A3B_Q2_GPU:
+            return .qwen4_35B_A3B_Q2_GPU
+        case .qwen4_35B_A3B_Q3_GPU:
+            return .qwen4_35B_A3B_Q3_GPU
+        case .qwen4_35B_A3B_Q4_GPU:
+            return .qwen4_35B_A3B_Q4_GPU
         }
     }
 
@@ -189,37 +308,163 @@ public final class ModelRegistry: @unchecked Sendable {
         .qwen3ASR17BGPU
     }
 
+    public func ownedModelFileURL(for spec: SmartClipModelSpec) -> URL {
+        modelsDirURL
+            .appendingPathComponent(spec.repoID, isDirectory: true)
+            .appendingPathComponent(spec.fileName, isDirectory: false)
+    }
+
+    /// Inspects whether `spec` is cached in SmartClip's own storage, reused from a shared sibling app, or not downloaded.
+    public func cacheLocation(for spec: SmartClipModelSpec) -> ModelCacheLocation {
+        let minValidSize: Int64 = max(1_000_000, spec.estimatedBytes / 2)
+        let compiledCacheBytes = directorySizeBytes(cacheDirURL.appendingPathComponent(spec.id, isDirectory: true))
+
+        let primary = ownedModelFileURL(for: spec)
+        if let sz = validFileSize(primary, minBytes: minValidSize) {
+            return .smartClipOwned(url: primary, modelBytes: sz, cacheBytes: compiledCacheBytes)
+        }
+
+        for source in sharedReadOnlySources {
+            let candidate = source.modelsDir
+                .appendingPathComponent(spec.repoID, isDirectory: true)
+                .appendingPathComponent(spec.fileName, isDirectory: false)
+            if let sz = validFileSize(candidate, minBytes: minValidSize) {
+                return .sharedExternal(url: candidate, modelBytes: sz, cacheBytes: compiledCacheBytes, sourceApp: source.appName)
+            }
+        }
+        return .notDownloaded
+    }
+
     /// Returns an existing local file URL for `spec` if already downloaded in SmartClip's cache
     /// or in a shared local `litert-community` cache.
     public func localModelURL(for spec: SmartClipModelSpec) -> URL? {
-        let minValidSize: Int64 = max(1_000_000, spec.estimatedBytes / 2)
-        let primary = modelsDirURL
-            .appendingPathComponent(spec.repoID, isDirectory: true)
-            .appendingPathComponent(spec.fileName, isDirectory: false)
-        if isValidFile(primary, minBytes: minValidSize) {
-            return primary
-        }
-        for dir in sharedReadOnlyModelDirs {
-            let candidate = dir
-                .appendingPathComponent(spec.repoID, isDirectory: true)
-                .appendingPathComponent(spec.fileName, isDirectory: false)
-            if isValidFile(candidate, minBytes: minValidSize) {
-                return candidate
-            }
-        }
-        return nil
+        cacheLocation(for: spec).fileURL
     }
 
     public func isDownloaded(_ spec: SmartClipModelSpec) -> Bool {
-        localModelURL(for: spec) != nil
+        cacheLocation(for: spec).isAvailable
     }
 
-    private func isValidFile(_ url: URL, minBytes: Int64) -> Bool {
+    /// Removes a downloaded model file owned by SmartClip along with its compiled LiteRT cache (and any sidecar `.xnnpack_cache` files).
+    /// Returns the total bytes freed. Does NOT delete files owned by external sibling apps.
+    @discardableResult
+    public func removeModel(_ spec: SmartClipModelSpec) throws -> Int64 {
+        let fm = FileManager.default
+        var freedBytes: Int64 = 0
+
+        let ownedFile = ownedModelFileURL(for: spec)
+        let repoFolder = ownedFile.deletingLastPathComponent()
+
+        if fm.fileExists(atPath: ownedFile.path) {
+            freedBytes += fileSizeBytes(ownedFile)
+            try fm.removeItem(at: ownedFile)
+            // Also clean up any LiteRT sidecar cache files next to the model (e.g. `*.xnnpack_cache`)
+            if let siblings = try? fm.contentsOfDirectory(at: repoFolder, includingPropertiesForKeys: nil) {
+                for item in siblings where item.lastPathComponent.hasPrefix(spec.fileName) {
+                    freedBytes += fileSizeBytes(item)
+                    try? fm.removeItem(at: item)
+                }
+            }
+            pruneEmptyDirectories(startingAt: repoFolder, stoppingAt: modelsDirURL)
+        }
+
+        // Remove SmartClip's compiled LiteRT cache for this model ID
+        freedBytes += clearCompiledCache(for: spec.id)
+
+        if freedBytes == 0 {
+            if case .sharedExternal(_, _, _, let sourceApp) = cacheLocation(for: spec) {
+                throw ModelRegistryError.modelNotOwnedBySmartClip(
+                    "\(spec.displayName) is shared read-only from \(sourceApp) and was not deleted so \(sourceApp) stays intact."
+                )
+            }
+        }
+        return freedBytes
+    }
+
+    /// Removes only the compiled LiteRT cache directory (`litert_cache/<modelID>`).
+    @discardableResult
+    public func clearCompiledCache(for modelID: String) -> Int64 {
+        let dir = cacheDirURL.appendingPathComponent(modelID, isDirectory: true)
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: dir.path) else { return 0 }
+        let bytes = directorySizeBytes(dir)
+        try? fm.removeItem(at: dir)
+        return bytes
+    }
+
+    /// Removes all downloaded models and compiled caches owned by SmartClip.
+    @discardableResult
+    public func removeAllOwnedModels() throws -> Int64 {
+        var totalFreed: Int64 = 0
+        for spec in SmartClipModelSpec.allSpecs {
+            let loc = cacheLocation(for: spec)
+            switch loc {
+            case .smartClipOwned:
+                totalFreed += (try? removeModel(spec)) ?? 0
+            case .sharedExternal(_, _, let cacheBytes, _) where cacheBytes > 0:
+                totalFreed += clearCompiledCache(for: spec.id)
+            default:
+                continue
+            }
+        }
+        return totalFreed
+    }
+
+    /// Total bytes currently used on disk by SmartClip-owned model weights and compiled LiteRT caches.
+    public func totalOwnedStorageBytes() -> Int64 {
+        directorySizeBytes(modelsDirURL) + directorySizeBytes(cacheDirURL)
+    }
+
+    private func validFileSize(_ url: URL, minBytes: Int64) -> Int64? {
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
+              let size = attrs[.size] as? NSNumber,
+              size.int64Value >= minBytes else {
+            return nil
+        }
+        return size.int64Value
+    }
+
+    private func fileSizeBytes(_ url: URL) -> Int64 {
         guard let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
               let size = attrs[.size] as? NSNumber else {
-            return false
+            return 0
         }
-        return size.int64Value >= minBytes
+        return size.int64Value
+    }
+
+    private func directorySizeBytes(_ dir: URL) -> Int64 {
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: dir.path),
+              let enumerator = fm.enumerator(
+                at: dir,
+                includingPropertiesForKeys: [.isRegularFileKey, .fileSizeKey],
+                options: [.skipsHiddenFiles]
+              ) else {
+            return 0
+        }
+        var total: Int64 = 0
+        for case let fileURL as URL in enumerator {
+            guard let vals = try? fileURL.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),
+                  vals.isRegularFile == true,
+                  let sz = vals.fileSize else { continue }
+            total += Int64(sz)
+        }
+        return total
+    }
+
+    private func pruneEmptyDirectories(startingAt dir: URL, stoppingAt root: URL) {
+        let fm = FileManager.default
+        var current = dir.standardizedFileURL
+        let rootStd = root.standardizedFileURL
+        while current.path.hasPrefix(rootStd.path) && current.path != rootStd.path {
+            let contents = (try? fm.contentsOfDirectory(atPath: current.path)) ?? []
+            if contents.isEmpty {
+                try? fm.removeItem(at: current)
+                current = current.deletingLastPathComponent()
+            } else {
+                break
+            }
+        }
     }
 
     /// Ensures the model exists locally, downloading from Hugging Face `litert-community` if needed.
@@ -247,7 +492,7 @@ public final class ModelRegistry: @unchecked Sendable {
         }
         let config = URLSessionConfiguration.default
         config.timeoutIntervalForRequest = 120
-        config.timeoutIntervalForResource = 3600
+        config.timeoutIntervalForResource = 7200
         let session = URLSession(configuration: config, delegate: delegate, delegateQueue: nil)
         defer { session.finishTasksAndInvalidate() }
 

@@ -37,6 +37,12 @@ public final class SmartClipPipeline: @unchecked Sendable {
 
     public init() {}
 
+    public func unloadAllModels() {
+        asrEngine.unload()
+        gemmaAnalyzer.unload()
+        reframer.unload()
+    }
+
     public func runFullPipeline(
         videoURL: URL,
         outputDirectory: URL,
@@ -62,7 +68,8 @@ public final class SmartClipPipeline: @unchecked Sendable {
         // Release ASR weights before loading Gemma 4 + RF-DETR to keep unified memory low
         asrEngine.unload()
 
-        // Stage 2: On-device Viral Clip Selection (Gemma 4 E2B on ANE)
+        // Stage 2: On-device Viral Clip Selection (Gemma 4 / Qwen4 via LiteRT-LM)
+        let llmBackendHint = config.llmModel.preferredBackend
         let (discoveredClips, gemmaBackend, _) = try await gemmaAnalyzer.findViralClips(
             in: transcript,
             config: config
@@ -71,7 +78,7 @@ public final class SmartClipPipeline: @unchecked Sendable {
                 stage: .analyzingClips,
                 fraction: 0.40 + frac * 0.22,
                 message: msg,
-                activeBackend: ModelRegistry.supportsAppleCoreAIANE ? .ane : .gpu
+                activeBackend: llmBackendHint
             ))
         }
         gemmaAnalyzer.unload()

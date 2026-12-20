@@ -77,6 +77,34 @@ final class SmartClipCoreTests: XCTestCase {
         XCTAssertEqual(deduped[0].startTime, 10.0, accuracy: 0.01)
         XCTAssertEqual(deduped[0].endTime, 45.0, accuracy: 0.01)
         XCTAssertEqual(deduped[1].score, 88)
+
+        // Verify wrapped {"clips": [...]} JSON (emitted by Qwen4 35B-A3B)
+        let wrappedQwenOutput = """
+        {"clips":[{"start":10.0,"end":45.0,"title":"Wrapped Clip","hook":"Hook","reason":"Reason","score":91,"keywords":["AI"]}]}
+        """
+        let parsedWrapped = Gemma4ClipAnalyzer.parseClipCandidatesJSON(
+            wrappedQwenOutput,
+            allSegments: segments,
+            videoDuration: 90.0,
+            minSec: 15.0,
+            maxSec: 60.0
+        )
+        XCTAssertEqual(parsedWrapped.count, 1)
+        XCTAssertEqual(parsedWrapped[0].title, "Wrapped Clip")
+
+        // Verify truncated JSON array salvage
+        let truncatedOutput = """
+        [{"start":10.0,"end":45.0,"title":"Complete Clip","hook":"Hook","reason":"Reason","score":90},{"start":60.0,"end":85.0,"title":"Cut Off
+        """
+        let parsedTruncated = Gemma4ClipAnalyzer.parseClipCandidatesJSON(
+            truncatedOutput,
+            allSegments: segments,
+            videoDuration: 90.0,
+            minSec: 15.0,
+            maxSec: 60.0
+        )
+        XCTAssertEqual(parsedTruncated.count, 1)
+        XCTAssertEqual(parsedTruncated[0].title, "Complete Clip")
     }
 
     func testCropTrajectoryCutPreservationAndSmoothing() {
@@ -116,5 +144,55 @@ final class SmartClipCoreTests: XCTestCase {
         let windows = AudioVADChunker.chunkSpeechWindows(samples: samples, sampleRate: sr)
         XCTAssertGreaterThanOrEqual(windows.count, 3)
         XCTAssertTrue(windows.allSatisfy { ($0.end - $0.start) <= 26.5 })
+    }
+
+    func testLLMOptionParsingAndModelSpecs() {
+        XCTAssertEqual(ClipLLMOption.parseCLI("4k"), .gemma4E2BANE4k)
+        XCTAssertEqual(ClipLLMOption.parseCLI("32k"), .gemma4E2BANE32k)
+        XCTAssertEqual(ClipLLMOption.parseCLI("gemma4-26b"), .gemma4_26B_A4B_GPU)
+        XCTAssertEqual(ClipLLMOption.parseCLI("e27b"), .gemma4_26B_A4B_GPU)
+        XCTAssertEqual(ClipLLMOption.parseCLI("qwen4-q2"), .qwen4_35B_A3B_Q2_GPU)
+        XCTAssertEqual(ClipLLMOption.parseCLI("qwen4"), .qwen4_35B_A3B_Q3_GPU)
+        XCTAssertEqual(ClipLLMOption.parseCLI("qwen4-q4"), .qwen4_35B_A3B_Q4_GPU)
+
+        XCTAssertEqual(SmartClipModelSpec.spec(withID: "gemma4-26b-a4b-gpu")?.repoID, "litert-community/gemma-4-26B-A4B-it-litert-lm")
+        XCTAssertEqual(SmartClipModelSpec.spec(withID: "qwen4-35b-a3b-q3-gpu")?.repoID, "litert-community/Qwen4-35B-A3B")
+        XCTAssertEqual(SmartClipModelSpec.spec(withID: "qwen4-35b-a3b-q3-gpu")?.preferredBackend, .gpu)
+    }
+
+    func testModelRemovalDeletesOwnedWeightsAndCompiledCache() throws {
+        let testSpec = SmartClipModelSpec(
+            id: "unit-test-dummy-model-\(UUID().uuidString)",
+            displayName: "Dummy Test Model",
+            role: .llm,
+            repoID: "litert-community/unit-test-dummy-\(UUID().uuidString)",
+            fileName: "dummy.litertlm",
+            preferredBackend: .gpu,
+            estimatedBytes: 1_500_000,
+            minimumMacOSMajor: 15,
+            notes: "Temporary test model"
+        )
+        let registry = ModelRegistry.shared
+        let modelURL = registry.ownedModelFileURL(for: testSpec)
+        try FileManager.default.createDirectory(at: modelURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data(repeating: 0xAB, count: 1_500_000).write(to: modelURL)
+
+        let compiledCacheDir = registry.cacheDir(for: testSpec.id)
+        let cacheArtifact = compiledCacheDir.appendingPathComponent("compiled.bin")
+        try Data(repeating: 0xCD, count: 200_000).write(to: cacheArtifact)
+
+        if case .smartClipOwned(let url, let mBytes, let cBytes) = registry.cacheLocation(for: testSpec) {
+            XCTAssertEqual(url.path, modelURL.path)
+            XCTAssertEqual(mBytes, 1_500_000)
+            XCTAssertEqual(cBytes, 200_000)
+        } else {
+            XCTFail("Expected smartClipOwned cache location")
+        }
+
+        let freed = try registry.removeModel(testSpec)
+        XCTAssertGreaterThanOrEqual(freed, 1_700_000)
+        XCTAssertEqual(registry.cacheLocation(for: testSpec), .notDownloaded)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: modelURL.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: compiledCacheDir.path))
     }
 }

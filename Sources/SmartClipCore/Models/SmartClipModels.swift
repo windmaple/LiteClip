@@ -359,23 +359,109 @@ public enum AspectRatioPreset: String, CaseIterable, Identifiable, Codable, Send
     }
 }
 
-public enum GemmaContextVariant: String, CaseIterable, Identifiable, Codable, Sendable {
-    case ane4k = "4k"
-    case ane32k = "32k"
+public enum ClipLLMOption: String, CaseIterable, Identifiable, Codable, Sendable {
+    case gemma4E2BANE4k = "gemma4-e2b-ane-4k"
+    case gemma4E2BANE32k = "gemma4-e2b-ane-32k"
+    case gemma4E2BGPU = "gemma4-e2b-gpu"
+    case gemma4_26B_A4B_GPU = "gemma4-26b-a4b-gpu"
+    case qwen4_35B_A3B_Q2_GPU = "qwen4-35b-a3b-q2-gpu"
+    case qwen4_35B_A3B_Q3_GPU = "qwen4-35b-a3b-q3-gpu"
+    case qwen4_35B_A3B_Q4_GPU = "qwen4-35b-a3b-q4-gpu"
 
     public var id: String { rawValue }
 
     public var displayName: String {
         switch self {
-        case .ane4k: return "Gemma 4 E2B ANE (4K)"
-        case .ane32k: return "Gemma 4 E2B ANE (32K)"
+        case .gemma4E2BANE4k: return "Gemma 4 E2B (ANE 4K)"
+        case .gemma4E2BANE32k: return "Gemma 4 E2B (ANE 32K)"
+        case .gemma4E2BGPU: return "Gemma 4 E2B (Metal GPU)"
+        case .gemma4_26B_A4B_GPU: return "Gemma 4 26B-A4B (Metal GPU)"
+        case .qwen4_35B_A3B_Q2_GPU: return "Qwen4 35B-A3B Q2 (GPU · 16GB+)"
+        case .qwen4_35B_A3B_Q3_GPU: return "Qwen4 35B-A3B Q3 (GPU · 24GB+)"
+        case .qwen4_35B_A3B_Q4_GPU: return "Qwen4 35B-A3B Q4 (GPU · 32GB+)"
+        }
+    }
+
+    public var shortName: String {
+        switch self {
+        case .gemma4E2BANE4k: return "Gemma 4 E2B"
+        case .gemma4E2BANE32k: return "Gemma 4 E2B 32K"
+        case .gemma4E2BGPU: return "Gemma 4 E2B"
+        case .gemma4_26B_A4B_GPU: return "Gemma 4 26B-A4B"
+        case .qwen4_35B_A3B_Q2_GPU: return "Qwen4 35B-A3B Q2"
+        case .qwen4_35B_A3B_Q3_GPU: return "Qwen4 35B-A3B Q3"
+        case .qwen4_35B_A3B_Q4_GPU: return "Qwen4 35B-A3B Q4"
+        }
+    }
+
+    public var preferredBackend: HardwareBackend {
+        switch self {
+        case .gemma4E2BANE4k, .gemma4E2BANE32k:
+            return ModelRegistry.supportsAppleCoreAIANE ? .ane : .gpu
+        case .gemma4E2BGPU, .gemma4_26B_A4B_GPU, .qwen4_35B_A3B_Q2_GPU, .qwen4_35B_A3B_Q3_GPU, .qwen4_35B_A3B_Q4_GPU:
+            return .gpu
         }
     }
 
     public var maxTokens: Int {
         switch self {
-        case .ane4k: return 4096
-        case .ane32k: return 16384
+        case .gemma4E2BANE4k: return 4096
+        case .gemma4E2BANE32k: return 16384
+        case .gemma4E2BGPU: return 8192
+        case .gemma4_26B_A4B_GPU: return 16384
+        case .qwen4_35B_A3B_Q2_GPU, .qwen4_35B_A3B_Q3_GPU, .qwen4_35B_A3B_Q4_GPU: return 16384
+        }
+    }
+
+    public var maxPromptChars: Int {
+        switch self {
+        case .gemma4E2BANE4k: return 7_500
+        case .gemma4E2BANE32k: return 28_000
+        case .gemma4E2BGPU: return 16_000
+        case .gemma4_26B_A4B_GPU: return 36_000
+        case .qwen4_35B_A3B_Q2_GPU, .qwen4_35B_A3B_Q3_GPU, .qwen4_35B_A3B_Q4_GPU: return 36_000
+        }
+    }
+
+    public var supportsSpeculativeDecoding: Bool {
+        switch self {
+        case .gemma4E2BANE4k, .gemma4E2BANE32k, .gemma4_26B_A4B_GPU:
+            return true
+        case .gemma4E2BGPU, .qwen4_35B_A3B_Q2_GPU, .qwen4_35B_A3B_Q3_GPU, .qwen4_35B_A3B_Q4_GPU:
+            return false
+        }
+    }
+
+    public var isQwen4: Bool {
+        switch self {
+        case .qwen4_35B_A3B_Q2_GPU, .qwen4_35B_A3B_Q3_GPU, .qwen4_35B_A3B_Q4_GPU:
+            return true
+        default:
+            return false
+        }
+    }
+
+    /// Parses canonical IDs as well as convenient CLI aliases (e.g. `4k`, `32k`, `26b`, `e27b`, `qwen4`, `qwen4-q3`).
+    public static func parseCLI(_ raw: String) -> ClipLLMOption? {
+        let key = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if let exact = ClipLLMOption(rawValue: key) { return exact }
+        switch key {
+        case "4k", "e2b", "gemma4", "gemma4-e2b", "gemma4-4k":
+            return .gemma4E2BANE4k
+        case "32k", "e2b-32k", "gemma4-32k":
+            return .gemma4E2BANE32k
+        case "e2b-gpu", "gemma4-gpu":
+            return .gemma4E2BGPU
+        case "26b", "26b-a4b", "gemma4-26b", "gemma4-26b-a4b", "27b", "e27b", "gemma4-27b", "gemma4-e27b":
+            return .gemma4_26B_A4B_GPU
+        case "qwen4-q2", "qwen4-35b-q2", "qwen4-35b-a3b-q2":
+            return .qwen4_35B_A3B_Q2_GPU
+        case "qwen4", "qwen4-35b", "qwen4-35b-a3b", "qwen4-q3", "qwen4-35b-q3", "qwen4-35b-a3b-q3":
+            return .qwen4_35B_A3B_Q3_GPU
+        case "qwen4-q4", "qwen4-35b-q4", "qwen4-35b-a3b-q4":
+            return .qwen4_35B_A3B_Q4_GPU
+        default:
+            return nil
         }
     }
 }
@@ -390,7 +476,7 @@ public struct PipelineConfig: Codable, Sendable {
     public var aspectRatio: AspectRatioPreset
     public var enableAutoReframe: Bool
     public var reframeSampleFPS: Double
-    public var gemmaVariant: GemmaContextVariant
+    public var llmModel: ClipLLMOption
     public var customFocusPrompt: String
     public var exportAllImmediately: Bool
 
@@ -402,7 +488,7 @@ public struct PipelineConfig: Codable, Sendable {
         aspectRatio: AspectRatioPreset = .vertical9x16,
         enableAutoReframe: Bool = true,
         reframeSampleFPS: Double = 2.0,
-        gemmaVariant: GemmaContextVariant = .ane4k,
+        llmModel: ClipLLMOption = ModelRegistry.supportsAppleCoreAIANE ? .gemma4E2BANE4k : .gemma4E2BGPU,
         customFocusPrompt: String = "",
         exportAllImmediately: Bool = true
     ) {
@@ -413,7 +499,7 @@ public struct PipelineConfig: Codable, Sendable {
         self.aspectRatio = aspectRatio
         self.enableAutoReframe = enableAutoReframe
         self.reframeSampleFPS = max(0.5, min(6.0, reframeSampleFPS))
-        self.gemmaVariant = gemmaVariant
+        self.llmModel = llmModel
         self.customFocusPrompt = customFocusPrompt
         self.exportAllImmediately = exportAllImmediately
     }
@@ -424,7 +510,7 @@ public enum PipelineStage: String, Sendable {
     case preparingModels = "Preparing Models"
     case extractingAudio = "Extracting Audio"
     case transcribing = "Transcribing (Qwen3-ASR GPU)"
-    case analyzingClips = "Finding Viral Clips (Gemma 4 ANE)"
+    case analyzingClips = "Finding Viral Clips (LLM)"
     case reframing = "Auto-Reframing Speakers (RF-DETR ANE)"
     case rendering = "Rendering Shorts & Dynamic Subtitles"
     case completed = "Completed"
