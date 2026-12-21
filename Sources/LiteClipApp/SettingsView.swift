@@ -116,7 +116,7 @@ struct SettingsView: View {
             }
         }
         .padding(20)
-        .frame(width: 720, height: 520)
+        .frame(width: 720, height: 470)
         .background(Color(red: 0.08, green: 0.09, blue: 0.12))
         .preferredColorScheme(.dark)
         .onAppear { vm.refreshModelCacheStatus() }

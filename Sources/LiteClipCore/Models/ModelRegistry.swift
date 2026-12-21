@@ -153,8 +153,7 @@ public struct LiteClipModelSpec: Identifiable, Hashable, Sendable {
     public static let allSpecs: [LiteClipModelSpec] = [
         .gemma4_26B_A4B_GPU,
         .qwen3ASR06BANE,
-        .rfdetrNanoANE,
-        .rfdetrNanoGPU
+        .rfdetrNanoANE
     ]
 
     public static func spec(withID rawID: String) -> LiteClipModelSpec? {
