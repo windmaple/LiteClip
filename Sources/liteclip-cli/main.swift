@@ -225,7 +225,7 @@ struct LiteClipCLI {
         let meta = try await VideoInspector.inspect(url: videoURL)
         let start = flagValue(args, "--start").flatMap(Double.init) ?? 0
         let end = flagValue(args, "--end").flatMap(Double.init) ?? min(meta.duration, start + 30)
-        let fps = flagValue(args, "--fps").flatMap(Double.init) ?? 2.0
+        let fps = flagValue(args, "--fps").flatMap(Double.init) ?? 4.0
 
         let reframer = RFDETRReframer()
         let track = try await reframer.trackClip(videoURL: videoURL, start: start, end: end, sampleFPS: fps) { frac, msg in
@@ -452,7 +452,7 @@ struct LiteClipCLI {
           --aspect <ratio>       Output aspect: 9:16 | 4:5 | 1:1 | original (default: 9:16)
           --focus <text>         Optional editorial instructions for Gemma 4 26B-A4B
           --no-reframe           Skip RF-DETR active speaker tracking (center crop)
-          --fps <n>              Frame sampling rate for RF-DETR tracking (default: 2.0)
+          --fps <n>              Frame sampling rate for RF-DETR tracking (default: 4.0)
         """)
     }
 

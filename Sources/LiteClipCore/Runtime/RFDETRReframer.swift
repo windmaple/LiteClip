@@ -1,5 +1,8 @@
+import AVFoundation
 import CLiteRTBridge
 import CoreGraphics
+import CoreImage
+import CoreVideo
 import Foundation
 
 public enum RFDETRReframerError: LocalizedError {
@@ -400,19 +403,38 @@ public final class RFDETRReframer: @unchecked Sendable {
         return (objects, latencyMs)
     }
 
-    /// Computes a smooth, shot-cut-aware 9:16 horizontal crop trajectory across `[start, end]`.
+    /// Computes a zero-lag, exact-frame shot-cut-aware 9:16 horizontal crop trajectory across `[start, end]`.
+    /// Scans every video frame via `AVAssetReader` for single-frame shot-cut precision, runs RF-DETR Nano (ANE)
+    /// on every cut frame and at `sampleFPS`, and applies zero-phase centered stabilization (no causal lag).
     public func trackClip(
         videoURL: URL,
         start: TimeInterval,
         end: TimeInterval,
-        sampleFPS: Double = 2.0,
+        sampleFPS: Double = 4.0,
         progress: (@Sendable (Double, String) -> Void)? = nil
     ) async throws -> CropTrack {
         let (spec, backend, fullyAccel) = try await ensureLoaded(progress: { frac, msg in
             progress?(frac * 0.25, msg)
         })
 
-        progress?(0.30, "Sampling frames for AI auto-reframe...")
+        progress?(0.28, "Scanning frames & shot cuts for AI auto-reframe...")
+        let clipStart = max(0, start)
+        let clipDuration = max(0.2, end - clipStart)
+
+        if let fastTrack = try? await trackClipWithAssetReader(
+            videoURL: videoURL,
+            clipStart: clipStart,
+            clipDuration: clipDuration,
+            sampleFPS: sampleFPS,
+            spec: spec,
+            backend: backend,
+            fullyAccel: fullyAccel,
+            progress: progress
+        ) {
+            return fastTrack
+        }
+
+        // Fallback path using exact-timestamp AVAssetImageGenerator
         let frames = try await VideoInspector.sampleFrames(
             from: videoURL,
             start: start,
@@ -436,6 +458,7 @@ public final class RFDETRReframer: @unchecked Sendable {
         var rawSamples: [(time: TimeInterval, centerX: Double, confidence: Float, isCut: Bool)] = []
         rawSamples.reserveCapacity(frames.count)
         var prevFingerprint: [Float]?
+        var recentDiffs: [Float] = []
         var prevTrackedX: Double = 0.5
         var totalLatencyMs: Double = 0
 
@@ -447,7 +470,13 @@ public final class RFDETRReframer: @unchecked Sendable {
             let fp = Self.computeFrameFingerprint(frame.image)
             let isCut: Bool
             if let prev = prevFingerprint {
-                isCut = Self.fingerprintDifference(prev, fp) > 0.28
+                let diff = Self.fingerprintDifference(prev, fp)
+                let med = Self.medianFloat(recentDiffs) ?? 0.03
+                isCut = diff > 0.16 || (diff > 0.09 && diff > med * 3.5)
+                if !isCut {
+                    recentDiffs.append(diff)
+                    if recentDiffs.count > 8 { recentDiffs.removeFirst() }
+                }
             } else {
                 isCut = false
             }
@@ -458,8 +487,6 @@ public final class RFDETRReframer: @unchecked Sendable {
             }.value
             totalLatencyMs += latencyMs
 
-            // Prioritize active speakers (`person`, COCO class 1); if none in frame (e.g. product/pet B-roll),
-            // track the most prominent high-confidence foreground subject.
             let people: [PersonDetection] = allObjects.filter { $0.category == 1 }.map { $0.box }
             let subjectCandidates: [PersonDetection] = !people.isEmpty
                 ? people
@@ -469,7 +496,6 @@ public final class RFDETRReframer: @unchecked Sendable {
                 prevTrackedX = primary.centerX
                 rawSamples.append((frame.relativeTime, primary.centerX, primary.score, isCut))
             } else {
-                // Keep previous framing inside same shot; gently re-center on a new shot with no subject
                 let fallbackX = isCut ? 0.5 : prevTrackedX
                 prevTrackedX = fallbackX
                 rawSamples.append((frame.relativeTime, fallbackX, 0.0, isCut))
@@ -491,7 +517,173 @@ public final class RFDETRReframer: @unchecked Sendable {
         )
     }
 
-    // MARK: - Trajectory Planning (Primary Subject + Shot Cuts + Deadzone Smoothing)
+    /// Hardware-decoded sequential frame scan via `AVAssetReader`.
+    /// Checks EVERY video frame for instant single-frame shot cuts and runs RF-DETR Nano (ANE)
+    /// on every cut frame plus regular `sampleFPS` intervals with exact PTS alignment to `ShortVideoExporter`.
+    private func trackClipWithAssetReader(
+        videoURL: URL,
+        clipStart: TimeInterval,
+        clipDuration: TimeInterval,
+        sampleFPS: Double,
+        spec: LiteClipModelSpec,
+        backend: HardwareBackend,
+        fullyAccel: Bool,
+        progress: (@Sendable (Double, String) -> Void)?
+    ) async throws -> CropTrack {
+        let asset = AVURLAsset(url: videoURL)
+        let tracks = try await asset.loadTracks(withMediaType: .video)
+        guard let videoTrack = tracks.first else {
+            throw RFDETRReframerError.runtimeError("No video track available for tracking.")
+        }
+        let preferredTransform = try await videoTrack.load(.preferredTransform)
+        let ciOrientation = Self.coreImageOrientationTransform(for: preferredTransform)
+
+        let timeRange = CMTimeRange(
+            start: CMTime(seconds: clipStart, preferredTimescale: 600),
+            duration: CMTime(seconds: clipDuration, preferredTimescale: 600)
+        )
+        let reader = try AVAssetReader(asset: asset)
+        reader.timeRange = timeRange
+        let output = AVAssetReaderTrackOutput(
+            track: videoTrack,
+            outputSettings: [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA]
+        )
+        output.alwaysCopiesSampleData = false
+        guard reader.canAdd(output) else {
+            throw RFDETRReframerError.runtimeError("Cannot attach tracking video reader output.")
+        }
+        reader.add(output)
+        guard reader.startReading() else {
+            throw RFDETRReframerError.runtimeError(reader.error?.localizedDescription ?? "Tracking reader failed.")
+        }
+
+        let sampleInterval = 1.0 / max(1.0, sampleFPS)
+        let ciContext = CIContext(options: [.useSoftwareRenderer: false, .cacheIntermediates: false])
+
+        var rawSamples: [(time: TimeInterval, centerX: Double, confidence: Float, isCut: Bool)] = []
+        var prevFingerprint: [Float]?
+        var recentDiffs: [Float] = []
+        var prevFrameTime: TimeInterval = 0
+        var lastDetectTime: TimeInterval = -999
+        var lastCutTime: TimeInterval = -999
+        var prevTrackedX: Double = 0.5
+        var prevTrackedConf: Float = 0.0
+        var totalLatencyMs: Double = 0
+        var detectCount = 0
+        var lastProgressUpdate = CFAbsoluteTimeGetCurrent()
+
+        while let sampleBuffer = output.copyNextSampleBuffer() {
+            try Task.checkCancellation()
+            guard let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { continue }
+            let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
+            let relTime = max(0, CMTimeGetSeconds(CMTimeSubtract(pts, timeRange.start)))
+
+            let fp = Self.computePixelBufferFingerprint(pixelBuffer)
+            var isCut = false
+            if let prev = prevFingerprint {
+                let diff = Self.fingerprintDifference(prev, fp)
+                let med = Self.medianFloat(recentDiffs) ?? 0.015
+                // Adjacent 24/30fps frames in the same shot differ by ~0.005-0.025;
+                // a studio camera cut spikes to >= 0.075 AND >= 4.2x the rolling median (or >= 0.14 absolute).
+                if (relTime - lastCutTime) >= 0.25 && (diff >= 0.14 || (diff >= 0.072 && diff >= med * 4.2)) {
+                    isCut = true
+                    lastCutTime = relTime
+                    recentDiffs.removeAll(keepingCapacity: true)
+                } else {
+                    recentDiffs.append(diff)
+                    if recentDiffs.count > 10 { recentDiffs.removeFirst() }
+                }
+            }
+            prevFingerprint = fp
+
+            let shouldDetect = rawSamples.isEmpty || isCut || (relTime - lastDetectTime >= sampleInterval)
+            if shouldDetect {
+                // Anchor the outgoing shot right before the cut frame so interpolation never drifts before the cut
+                if isCut, let last = rawSamples.last, prevFrameTime > last.time + 0.005 {
+                    rawSamples.append((prevFrameTime, last.centerX, last.confidence, false))
+                }
+
+                let cgImage = autoreleasepool { () -> CGImage? in
+                    var ci = CIImage(cvPixelBuffer: pixelBuffer)
+                    if !ciOrientation.isIdentity {
+                        ci = ci.transformed(by: ciOrientation)
+                    }
+                    let ext = ci.extent
+                    if ext.origin != .zero {
+                        ci = ci.transformed(by: CGAffineTransform(translationX: -ext.origin.x, y: -ext.origin.y))
+                    }
+                    return ciContext.createCGImage(ci, from: ci.extent)
+                }
+
+                if let cgImage {
+                    let (allObjects, latencyMs) = try await Task.detached(priority: .userInitiated) { [self] in
+                        try self.detectObjects(in: cgImage, scoreThreshold: 0.35)
+                    }.value
+                    totalLatencyMs += latencyMs
+                    detectCount += 1
+                    lastDetectTime = relTime
+
+                    let people: [PersonDetection] = allObjects.filter { $0.category == 1 }.map { $0.box }
+                    let subjectCandidates: [PersonDetection] = !people.isEmpty
+                        ? people
+                        : allObjects.filter { $0.box.score >= 0.50 }.map { $0.box }
+
+                    if let primary = Self.choosePrimarySubject(from: subjectCandidates, previousCenterX: isCut ? 0.5 : prevTrackedX, isCut: isCut) {
+                        prevTrackedX = primary.centerX
+                        prevTrackedConf = primary.score
+                        rawSamples.append((relTime, primary.centerX, primary.score, isCut))
+                    } else {
+                        let fallbackX = isCut ? 0.5 : prevTrackedX
+                        prevTrackedX = fallbackX
+                        prevTrackedConf = 0.0
+                        rawSamples.append((relTime, fallbackX, 0.0, isCut))
+                    }
+
+                    let now = CFAbsoluteTimeGetCurrent()
+                    if now - lastProgressUpdate >= 0.12 {
+                        lastProgressUpdate = now
+                        let frac = 0.30 + 0.65 * min(1.0, relTime / max(0.1, clipDuration))
+                        progress?(frac, "Tracking active speaker on \(backend.badgeLabel) (\(detectCount) samples)...")
+                    }
+                }
+            }
+
+            prevFrameTime = relTime
+        }
+
+        guard !rawSamples.isEmpty else {
+            return CropTrack(
+                clipStart: clipStart,
+                clipEnd: clipStart + clipDuration,
+                keyframes: [CropKeyframe(time: 0, centerX: 0.5, confidence: 0)],
+                modelID: spec.id,
+                backend: backend,
+                isFullyAccelerated: fullyAccel,
+                averageLatencyMs: 0
+            )
+        }
+
+        // Ensure trajectory spans through the final video frame
+        if let last = rawSamples.last, prevFrameTime > last.time + 0.02 {
+            rawSamples.append((prevFrameTime, prevTrackedX, prevTrackedConf, false))
+        }
+
+        let smoothed = Self.smoothTrajectory(rawSamples)
+        let avgLatency = totalLatencyMs / Double(max(1, detectCount))
+        progress?(1.0, String(format: "Tracked %d samples on %@ (%.1f ms/frame)", detectCount, backend.badgeLabel, avgLatency))
+
+        return CropTrack(
+            clipStart: clipStart,
+            clipEnd: clipStart + clipDuration,
+            keyframes: smoothed,
+            modelID: spec.id,
+            backend: backend,
+            isFullyAccelerated: fullyAccel,
+            averageLatencyMs: avgLatency
+        )
+    }
+
+    // MARK: - Trajectory Planning (Primary Subject + Zero-Lag Shot Cuts & Centered Smoothing)
 
     public static func choosePrimarySubject(
         from people: [PersonDetection],
@@ -517,17 +709,21 @@ public final class RFDETRReframer: @unchecked Sendable {
         return sizeScore + confScore - continuityPenalty - centerBias
     }
 
-    /// Applies deadzone stabilization + intra-shot Gaussian smoothing while preserving instant shot cuts.
+    /// Applies zero-phase (non-lagging) stabilization + intra-shot centered smoothing while preserving
+    /// instant single-frame camera cuts. Also splits on large sudden subject switches (`>= 0.24`).
     public static func smoothTrajectory(
         _ samples: [(time: TimeInterval, centerX: Double, confidence: Float, isCut: Bool)]
     ) -> [CropKeyframe] {
         guard !samples.isEmpty else { return [] }
 
-        // Partition into continuous shots separated by `isCut`
+        // Partition into continuous shots separated by `isCut` OR a large sudden subject switch
         var shotRanges: [Range<Int>] = []
         var shotStart = 0
         for i in 1..<samples.count {
-            if samples[i].isCut {
+            let suddenSwitch = abs(samples[i].centerX - samples[i - 1].centerX) >= 0.24
+                && samples[i].confidence >= 0.45
+                && samples[i - 1].confidence >= 0.45
+            if samples[i].isCut || suddenSwitch {
                 shotRanges.append(shotStart..<i)
                 shotStart = i
             }
@@ -537,32 +733,51 @@ public final class RFDETRReframer: @unchecked Sendable {
         var output: [CropKeyframe] = []
         output.reserveCapacity(samples.count)
 
-        for range in shotRanges {
+        for (shotIdx, range) in shotRanges.enumerated() {
             let shot = Array(samples[range])
-            // 1. Deadzone filter: ignore tiny <3.5% jitter so tripod shots stay rock steady
-            var stabilized = [Double](repeating: 0.5, count: shot.count)
-            stabilized[0] = shot[0].centerX
-            for i in 1..<shot.count {
-                let target = shot[i].centerX
-                let delta = target - stabilized[i - 1]
-                if abs(delta) < 0.035 {
-                    stabilized[i] = stabilized[i - 1]
+            let startsWithCut = (shotIdx > 0) || shot[0].isCut
+
+            // 1. 3-point centered median filter (eliminates single-frame detection glitches with ZERO lag)
+            var denoised = [Double](repeating: 0.5, count: shot.count)
+            for i in 0..<shot.count {
+                if shot.count >= 3 && i > 0 && i < shot.count - 1 {
+                    let vals = [shot[i - 1].centerX, shot[i].centerX, shot[i + 1].centerX].sorted()
+                    denoised[i] = vals[1]
                 } else {
-                    // Exponential follow with max velocity cap
-                    let step = max(-0.14, min(0.14, delta * 0.55))
-                    stabilized[i] = stabilized[i - 1] + step
+                    denoised[i] = shot[i].centerX
                 }
             }
 
-            // 2. 5-tap symmetric smoothing kernel within the shot
-            let kernel: [Double] = [0.1, 0.2, 0.4, 0.2, 0.1]
+            // 2. Stationary tripod lock: if total horizontal movement across the shot is small (< 7.5%),
+            // lock cleanly to the shot's median centerX so seated speakers stay rock-steady with zero drift.
+            let minX = denoised.min() ?? 0.5
+            let maxX = denoised.max() ?? 0.5
+            if (maxX - minX) < 0.075 {
+                let sorted = denoised.sorted()
+                let medianX = sorted[sorted.count / 2]
+                for i in 0..<shot.count {
+                    output.append(
+                        CropKeyframe(
+                            time: shot[i].time,
+                            centerX: max(0.0, min(1.0, medianX)),
+                            confidence: shot[i].confidence,
+                            isCut: (i == 0) ? startsWithCut : false
+                        )
+                    )
+                }
+                continue
+            }
+
+            // 3. Moving shot: zero-phase symmetric 3-tap smoothing ([0.22, 0.56, 0.22]) so the frame tracks
+            // smoothly with ZERO trailing lag.
+            let kernel: [Double] = [0.22, 0.56, 0.22]
             for i in 0..<shot.count {
                 var sum = 0.0
                 var weightSum = 0.0
-                for k in -2...2 {
+                for k in -1...1 {
                     let idx = max(0, min(shot.count - 1, i + k))
-                    let w = kernel[k + 2]
-                    sum += stabilized[idx] * w
+                    let w = kernel[k + 1]
+                    sum += denoised[idx] * w
                     weightSum += w
                 }
                 let smoothedX = max(0.0, min(1.0, sum / max(1e-6, weightSum)))
@@ -571,7 +786,7 @@ public final class RFDETRReframer: @unchecked Sendable {
                         time: shot[i].time,
                         centerX: smoothedX,
                         confidence: shot[i].confidence,
-                        isCut: (i == 0) ? shot[0].isCut : false
+                        isCut: (i == 0) ? startsWithCut : false
                     )
                 )
             }
@@ -579,7 +794,55 @@ public final class RFDETRReframer: @unchecked Sendable {
         return output
     }
 
-    // MARK: - Image Preprocessing & Shot-Cut Fingerprinting
+    // MARK: - Image Preprocessing & Fast Shot-Cut Fingerprinting
+
+    private static func computePixelBufferFingerprint(_ pixelBuffer: CVPixelBuffer) -> [Float] {
+        CVPixelBufferLockBaseAddress(pixelBuffer, .readOnly)
+        defer { CVPixelBufferUnlockBaseAddress(pixelBuffer, .readOnly) }
+
+        guard let base = CVPixelBufferGetBaseAddress(pixelBuffer) else { return [] }
+        let width = CVPixelBufferGetWidth(pixelBuffer)
+        let height = CVPixelBufferGetHeight(pixelBuffer)
+        let bytesPerRow = CVPixelBufferGetBytesPerRow(pixelBuffer)
+        guard width >= 16 && height >= 16 else { return [] }
+
+        let grid = 16
+        var out = [Float](repeating: 0, count: grid * grid * 3)
+        let ptr = base.assumingMemoryBound(to: UInt8.self)
+        let scale: Float = 1.0 / 255.0
+        var dst = 0
+        for gy in 0..<grid {
+            let y = (gy * height + height / 2) / grid
+            let row = ptr.advanced(by: y * bytesPerRow)
+            for gx in 0..<grid {
+                let x = (gx * width + width / 2) / grid
+                let px = x * 4
+                // BGRA pixel order
+                out[dst] = Float(row[px + 2]) * scale
+                out[dst + 1] = Float(row[px + 1]) * scale
+                out[dst + 2] = Float(row[px]) * scale
+                dst += 3
+            }
+        }
+        return out
+    }
+
+    private static func coreImageOrientationTransform(for t: CGAffineTransform) -> CGAffineTransform {
+        let angle = atan2(t.b, t.a)
+        let degrees = Int((angle * 180.0 / .pi).rounded())
+        switch (degrees + 360) % 360 {
+        case 90: return CGAffineTransform(rotationAngle: -.pi / 2)
+        case 180: return CGAffineTransform(rotationAngle: .pi)
+        case 270: return CGAffineTransform(rotationAngle: .pi / 2)
+        default: return .identity
+        }
+    }
+
+    private static func medianFloat(_ values: [Float]) -> Float? {
+        guard !values.isEmpty else { return nil }
+        let s = values.sorted()
+        return s[s.count / 2]
+    }
 
     private static func preprocessImageToRGB01(_ image: CGImage, width: Int, height: Int) throws -> [Float] {
         let bytesPerRow = width * 4

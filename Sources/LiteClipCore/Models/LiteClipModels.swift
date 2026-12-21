@@ -263,8 +263,8 @@ public struct CropTrack: Codable, Hashable, Sendable {
         let a = keyframes[low]
         let b = keyframes[high]
         if b.isCut {
-            // Instant camera cut at the midpoint or exact boundary
-            return t < b.time ? a.centerX : b.centerX
+            // Instant camera cut right on the cut frame boundary (with 2ms tolerance for floating-point PTS)
+            return (t + 0.002) < b.time ? a.centerX : b.centerX
         }
         let span = b.time - a.time
         guard span > 1e-6 else { return b.centerX }
@@ -505,7 +505,7 @@ public struct PipelineConfig: Codable, Sendable {
         subtitleStyle: SubtitleStyle = .viralPop,
         aspectRatio: AspectRatioPreset = .vertical9x16,
         enableAutoReframe: Bool = true,
-        reframeSampleFPS: Double = 2.0,
+        reframeSampleFPS: Double = 4.0,
         llmModel: ClipLLMOption = .gemma4_26B_A4B_GPU,
         customFocusPrompt: String = "",
         exportAllImmediately: Bool = true

@@ -186,10 +186,10 @@ public enum ShortVideoExporter {
                 errLock.unlock()
             }
 
-            // Video pump
+            // Video pump (uses shared timeRange.start origin so video, audio, and cropTrack stay frame-locked)
             group.enter()
             var lastProgressReport = CFAbsoluteTimeGetCurrent()
-            var firstVideoPTS: CMTime?
+            let sharedOrigin = timeRange.start
 
             videoInput.requestMediaDataWhenReady(on: videoQueue) {
                 while videoInput.isReadyForMoreMediaData {
@@ -206,8 +206,7 @@ public enum ShortVideoExporter {
                     }
                     guard let srcBuffer = CMSampleBufferGetImageBuffer(sample) else { continue }
                     let pts = CMSampleBufferGetPresentationTimeStamp(sample)
-                    if firstVideoPTS == nil { firstVideoPTS = pts }
-                    let relCM = CMTimeSubtract(pts, firstVideoPTS ?? timeRange.start)
+                    let relCM = CMTimeSubtract(pts, sharedOrigin)
                     let relSec = max(0, CMTimeGetSeconds(relCM))
 
                     autoreleasepool {
@@ -266,10 +265,9 @@ public enum ShortVideoExporter {
                 }
             }
 
-            // Audio pump
+            // Audio pump (uses same sharedOrigin as video + gentle 25ms fade-in / 60ms fade-out)
             if let aOut = audioOutput, let aIn = audioInput {
                 group.enter()
-                var firstAudioPTS: CMTime?
                 aIn.requestMediaDataWhenReady(on: audioQueue) {
                     while aIn.isReadyForMoreMediaData {
                         if Task.isCancelled {
@@ -283,9 +281,15 @@ public enum ShortVideoExporter {
                             return
                         }
                         let pts = CMSampleBufferGetPresentationTimeStamp(sample)
-                        if firstAudioPTS == nil { firstAudioPTS = pts }
-                        let offset = firstAudioPTS ?? timeRange.start
-                        if let shifted = Self.shiftSampleBuffer(sample, bySubtracting: offset) {
+                        let relStartSec = max(0, CMTimeGetSeconds(CMTimeSubtract(pts, sharedOrigin)))
+                        Self.applyEdgeFadesToPCM16(
+                            sample: sample,
+                            bufferStartSec: relStartSec,
+                            clipDuration: clipDuration,
+                            fadeInSec: 0.025,
+                            fadeOutSec: 0.060
+                        )
+                        if let shifted = Self.shiftSampleBuffer(sample, bySubtracting: sharedOrigin) {
                             _ = aIn.append(shifted)
                         }
                     }
@@ -371,6 +375,41 @@ public enum ShortVideoExporter {
             return CGAffineTransform(rotationAngle: .pi / 2)
         default:
             return .identity
+        }
+    }
+
+    private static func applyEdgeFadesToPCM16(
+        sample: CMSampleBuffer,
+        bufferStartSec: TimeInterval,
+        clipDuration: TimeInterval,
+        fadeInSec: TimeInterval,
+        fadeOutSec: TimeInterval
+    ) {
+        let fadeOutStart = max(fadeInSec, clipDuration - fadeOutSec)
+        guard bufferStartSec < fadeInSec + 0.05 || bufferStartSec + 0.15 > fadeOutStart else { return }
+        guard let block = CMSampleBufferGetDataBuffer(sample) else { return }
+        var totalLen = 0
+        var ptr: UnsafeMutablePointer<Int8>?
+        guard CMBlockBufferGetDataPointer(block, atOffset: 0, lengthAtOffsetOut: nil, totalLengthOut: &totalLen, dataPointerOut: &ptr) == kCMBlockBufferNoErr,
+              let ptr, totalLen >= 4 else { return }
+
+        let numFrames = totalLen / 4 // 2 channels * 2 bytes (Int16 stereo @ 48 kHz)
+        let samples = UnsafeMutableRawPointer(ptr).bindMemory(to: Int16.self, capacity: numFrames * 2)
+        let invSR = 1.0 / 48_000.0
+        for f in 0..<numFrames {
+            let t = bufferStartSec + Double(f) * invSR
+            var gain = 1.0
+            if t < fadeInSec {
+                gain = min(gain, max(0.0, t / max(1e-4, fadeInSec)))
+            }
+            if t > fadeOutStart {
+                gain = min(gain, max(0.0, (clipDuration - t) / max(1e-4, fadeOutSec)))
+            }
+            if gain < 0.999 {
+                let idx = f * 2
+                samples[idx] = Int16((Double(samples[idx]) * gain).rounded())
+                samples[idx + 1] = Int16((Double(samples[idx + 1]) * gain).rounded())
+            }
         }
     }
 

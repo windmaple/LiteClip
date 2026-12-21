@@ -124,10 +124,21 @@ final class LiteClipCoreTests: XCTestCase {
 
         let track = CropTrack(
             clipStart: 0, clipEnd: 2.5, keyframes: smoothed,
-            modelID: "rfdetr-nano-ane", backend: .ane, isFullyAccelerated: true, averageLatencyMs: 21.0
+            modelID: "rfdetr-nano-ane", backend: .ane, isFullyAccelerated: true, averageLatencyMs: 15.0
         )
         XCTAssertLessThan(track.centerX(atRelativeTime: 1.4), 0.35)
         XCTAssertGreaterThan(track.centerX(atRelativeTime: 1.5), 0.70)
+
+        // Sudden subject switch without explicit cut flag should also snap with zero lag
+        let switchSamples: [(time: TimeInterval, centerX: Double, confidence: Float, isCut: Bool)] = [
+            (0.0, 0.25, 0.9, false),
+            (0.25, 0.26, 0.9, false),
+            (0.50, 0.76, 0.92, false),
+            (0.75, 0.77, 0.92, false)
+        ]
+        let switchSmoothed = RFDETRReframer.smoothTrajectory(switchSamples)
+        XCTAssertTrue(switchSmoothed[2].isCut)
+        XCTAssertGreaterThan(switchSmoothed[2].centerX, 0.72)
     }
 
     func testVADChunkerRespectsMaxWindow() {
@@ -139,8 +150,58 @@ final class LiteClipCoreTests: XCTestCase {
             samples[i] = inPause ? 0.001 : 0.25 * sin(Float(sec) * 440.0 * 2 * .pi)
         }
         let windows = AudioVADChunker.chunkSpeechWindows(samples: samples, sampleRate: sr)
-        XCTAssertGreaterThanOrEqual(windows.count, 3)
-        XCTAssertTrue(windows.allSatisfy { ($0.end - $0.start) <= 26.5 })
+        XCTAssertGreaterThanOrEqual(windows.count, 4)
+        XCTAssertTrue(windows.allSatisfy { ($0.end - $0.start) <= 18.5 })
+    }
+
+    func testAcousticClipBoundRefinementExtendsMidSentenceAndTrimsBleed() {
+        let sr = 16_000
+        // Build 10s of synthetic speech:
+        // [0.5s .. 4.8s] Sentence 1
+        // [4.8s .. 5.4s] 600ms natural pause
+        // [5.4s .. 9.0s] Sentence 2
+        var samples = [Float](repeating: 0, count: sr * 10)
+        for i in 0..<samples.count {
+            let t = Double(i) / Double(sr)
+            let speaking = (t >= 0.5 && t <= 4.8) || (t >= 5.4 && t <= 9.0)
+            samples[i] = speaking ? 0.25 * sin(Float(t) * 320.0 * 2 * .pi) : 0.0005
+        }
+
+        // Case 1: clipEnd lands mid-sentence at 4.2s -> should extend past 4.8s into the pause (~4.96s)
+        let (_, extendedEnd) = AudioVADChunker.refineClipBounds(
+            samples: samples,
+            sampleRate: sr,
+            windowOrigin: 0.0,
+            clipStart: 0.5,
+            clipEnd: 4.2,
+            videoDuration: 10.0
+        )
+        XCTAssertGreaterThanOrEqual(extendedEnd, 4.85)
+        XCTAssertLessThanOrEqual(extendedEnd, 5.35)
+
+        // Case 2: clipEnd bled into first 0.35s of Sentence 2 (at 5.75s) -> should pull back into pause (~4.94s..5.35s)
+        let (_, trimmedEnd) = AudioVADChunker.refineClipBounds(
+            samples: samples,
+            sampleRate: sr,
+            windowOrigin: 0.0,
+            clipStart: 0.5,
+            clipEnd: 5.75,
+            videoDuration: 10.0
+        )
+        XCTAssertGreaterThanOrEqual(trimmedEnd, 4.85)
+        XCTAssertLessThanOrEqual(trimmedEnd, 5.40)
+
+        // Verify cross-window seam stitching repairs dangling words & reflexive continuations
+        let broken = [
+            TranscriptSegment(id: 1, startTime: 0.0, endTime: 5.0, text: "You can deeply improve model development."),
+            TranscriptSegment(id: 2, startTime: 5.1, endTime: 6.5, text: "Itself, right?"),
+            TranscriptSegment(id: 3, startTime: 7.2, endTime: 10.0, text: "It's interesting to think about how the."),
+            TranscriptSegment(id: 4, startTime: 10.1, endTime: 14.0, text: "Private frontier labs handle safety.")
+        ]
+        let stitched = Qwen3ASREngine.stitchBrokenWindowSeams(broken)
+        XCTAssertEqual(stitched.count, 2)
+        XCTAssertTrue(stitched[0].text.contains("model development itself, right?"))
+        XCTAssertTrue(stitched[1].text.contains("how the private frontier labs"))
     }
 
     func testModelStackAndClipLengthPresets() {

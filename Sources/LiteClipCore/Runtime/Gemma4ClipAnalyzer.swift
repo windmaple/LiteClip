@@ -378,6 +378,7 @@ public final class Gemma4ClipAnalyzer: @unchecked Sendable {
         Read the timestamped transcript and select ONLY the top \(clipsWanted) most compelling, self-contained viral short clips.
         Do NOT echo or list all transcript segments. Return ONLY a valid JSON array of \(clipsWanted) clip object(s), with no markdown fences and no extra text.
         Each clip must span between \(Int(effectiveMin)) and \(Int(effectiveMax)) seconds (combining multiple consecutive transcript lines into one complete story or insight).
+        ALWAYS start on the beginning of a complete sentence and end on the completion of a full sentence - never start or end mid-sentence.
 
         Required JSON array format:
         [
@@ -477,22 +478,24 @@ public final class Gemma4ClipAnalyzer: @unchecked Sendable {
                 continue
             }
 
-            // Snap to nearest segment boundaries for clean speech entry/exit
+            // Snap to clean sentence-complete segment boundaries so audio never starts or ends mid-sentence
             var start = snapStart(rawStart, in: allSegments)
-            var end = snapEnd(rawEnd, in: allSegments)
+            var end = snapEndToCompleteSentence(rawEnd, minEnd: start + 3.0, in: allSegments)
             start = max(0, min(videoDuration - 1.0, start))
             end = max(start + 3.0, min(videoDuration, end))
 
-            // Enforce tight clip length bounds around [effectiveMin, maxSec]
-            if end - start > maxSec + 3.0 {
-                end = snapEnd(start + maxSec, in: allSegments)
-                if end - start > maxSec + 3.0 {
-                    end = start + maxSec
-                }
-                end = min(videoDuration, max(start + effectiveMin, end))
+            // Enforce clip length bounds around [effectiveMin, maxSec] WITHOUT ever chopping mid-sentence
+            if end - start > maxSec + 4.0 {
+                end = snapEndToCompleteSentence(
+                    start + maxSec,
+                    minEnd: start + effectiveMin,
+                    maxEnd: min(videoDuration, start + maxSec + 6.0),
+                    in: allSegments
+                )
+                end = min(videoDuration, max(start + 3.0, end))
             }
             if end - start < effectiveMin && videoDuration >= effectiveMin {
-                end = min(videoDuration, snapEnd(start + effectiveMin, in: allSegments))
+                end = min(videoDuration, snapEndToCompleteSentence(start + effectiveMin, minEnd: start + effectiveMin, in: allSegments))
                 if end - start < effectiveMin {
                     start = max(0, snapStart(end - effectiveMin, in: allSegments))
                 }
@@ -565,9 +568,18 @@ public final class Gemma4ClipAnalyzer: @unchecked Sendable {
         var result: [TranscriptSegment] = []
         var nextID = 1
         for seg in allSegments {
-            guard seg.endTime > startTime + 0.05 && seg.startTime < endTime - 0.05 else { continue }
-            let clippedStart = max(startTime, seg.startTime)
-            let clippedEnd = min(endTime, seg.endTime)
+            let interStart = max(startTime, seg.startTime)
+            let interEnd = min(endTime, seg.endTime)
+            let overlap = interEnd - interStart
+            guard overlap > 0.15 else { continue }
+            // Skip barely-touched edge segments (< 40% overlap and < 1.2s) so un-spoken trailing sentences
+            // never appear in the subtitles.
+            let segDur = max(0.2, seg.duration)
+            if (overlap / segDur) < 0.40 && overlap < 1.2 {
+                continue
+            }
+            let clippedStart = interStart
+            let clippedEnd = interEnd
             let words = seg.words.filter { $0.endTime > startTime && $0.startTime < endTime }
                 .map { w in
                     WordTiming(
@@ -690,18 +702,91 @@ public final class Gemma4ClipAnalyzer: @unchecked Sendable {
         )
     }
 
+    private static func endsSentence(_ text: String) -> Bool {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            .trimmingCharacters(in: CharacterSet(charactersIn: "\"'”’)]"))
+        guard let last = trimmed.last else { return false }
+        return ".!?。！？".contains(last)
+    }
+
     private static func snapStart(_ t: TimeInterval, in segments: [TranscriptSegment]) -> TimeInterval {
-        guard let nearest = segments.min(by: { abs($0.startTime - t) < abs($1.startTime - t) }) else {
+        guard !segments.isEmpty else { return t }
+        guard let nearestIdx = segments.indices.min(by: { abs(segments[$0].startTime - t) < abs(segments[$1].startTime - t) }) else {
             return t
         }
-        return abs(nearest.startTime - t) <= 3.5 ? nearest.startTime : t
+        guard abs(segments[nearestIdx].startTime - t) <= 4.0 else { return t }
+
+        // If this segment is a mid-sentence fragment (previous segment didn't end a sentence),
+        // prefer the next clean sentence start if it is close (within 3.0s).
+        if nearestIdx > 0 && !endsSentence(segments[nearestIdx - 1].text) {
+            if nearestIdx + 1 < segments.count,
+               endsSentence(segments[nearestIdx].text),
+               (segments[nearestIdx + 1].startTime - segments[nearestIdx].startTime) <= 3.0 {
+                return segments[nearestIdx + 1].startTime
+            }
+        }
+        return segments[nearestIdx].startTime
     }
 
     private static func snapEnd(_ t: TimeInterval, in segments: [TranscriptSegment]) -> TimeInterval {
-        guard let nearest = segments.min(by: { abs($0.endTime - t) < abs($1.endTime - t) }) else {
-            return t
+        snapEndToCompleteSentence(t, minEnd: 0, maxEnd: nil, in: segments)
+    }
+
+    private static func isTruePauseAfter(index: Int, in segments: [TranscriptSegment]) -> Bool {
+        guard index >= 0 && index < segments.count else { return false }
+        if index == segments.count - 1 { return true }
+        return (segments[index + 1].startTime - segments[index].endTime) >= 0.05
+    }
+
+    private static func snapEndToCompleteSentence(
+        _ target: TimeInterval,
+        minEnd: TimeInterval,
+        maxEnd: TimeInterval? = nil,
+        in segments: [TranscriptSegment]
+    ) -> TimeInterval {
+        guard !segments.isEmpty else { return target }
+
+        let upperBound = maxEnd ?? Double.greatestFiniteMagnitude
+
+        // 1. Strongly prefer complete sentence-ending segments that ALSO land on a ground-truth VAD pause
+        // (guaranteed exact acoustic ending with real silence before the next sentence!).
+        let truePauseSentenceEnders = segments.indices.filter { idx in
+            let seg = segments[idx]
+            return endsSentence(seg.text)
+                && isTruePauseAfter(index: idx, in: segments)
+                && seg.endTime >= minEnd - 0.5
+                && seg.endTime <= upperBound + 4.0
         }
-        return abs(nearest.endTime - t) <= 3.5 ? nearest.endTime : t
+        if let bestIdx = truePauseSentenceEnders.min(by: { abs(segments[$0].endTime - target) < abs(segments[$1].endTime - target) }),
+           abs(segments[bestIdx].endTime - target) <= 7.5 {
+            return segments[bestIdx].endTime
+        }
+
+        // 2. Next, prefer any complete sentence-ending segment inside [minEnd, upperBound] closest to `target`
+        let sentenceEnders = segments.filter { seg in
+            endsSentence(seg.text) && seg.endTime >= minEnd - 0.5 && seg.endTime <= upperBound
+        }
+        if let best = sentenceEnders.min(by: { abs($0.endTime - target) < abs($1.endTime - target) }),
+           abs(best.endTime - target) <= 8.0 {
+            return best.endTime
+        }
+
+        // 3. Otherwise snap to nearest segment boundary and extend forward 1-2 segments if needed to finish the sentence
+        guard let nearestIdx = segments.indices.min(by: { abs(segments[$0].endTime - target) < abs(segments[$1].endTime - target) }) else {
+            return target
+        }
+        var chosenIdx = nearestIdx
+        if !endsSentence(segments[chosenIdx].text) {
+            for lookahead in (chosenIdx + 1)..<min(segments.count, chosenIdx + 3) {
+                let candidateEnd = segments[lookahead].endTime
+                if candidateEnd > upperBound + 4.0 { break }
+                if endsSentence(segments[lookahead].text) {
+                    chosenIdx = lookahead
+                    break
+                }
+            }
+        }
+        return segments[chosenIdx].endTime
     }
 
     private static func extractDouble(_ any: Any?) -> Double? {

@@ -86,6 +86,44 @@ public final class LiteClipPipeline: @unchecked Sendable {
         var clips = discoveredClips
         var visionBackend: HardwareBackend? = nil
 
+        // Stage 2b: Waveform-verified acoustic boundary refinement so audio never cuts mid-word
+        // or bleeds into the first word of the following sentence.
+        for i in clips.indices {
+            try Task.checkCancellation()
+            let curEnd = clips[i].endTime
+            // Check how much acoustic headroom exists before the next spoken segment starts
+            let nextSeg = transcript.segments.first(where: { $0.startTime >= curEnd - 0.05 })
+            let gapToNext = nextSeg.map { max(0, $0.startTime - curEnd) } ?? 1.5
+            // At a true VAD pause boundary (gap >= 0.05s), only allow tight fine-tuning so we never
+            // wander into the next sentence; at an internal split, allow up to 0.75s to finish the final word.
+            let maxExt: TimeInterval = gapToNext >= 0.05 ? min(0.45, max(0.15, gapToNext + 0.12)) : 0.75
+
+            let probeStart = max(0, clips[i].startTime - 1.5)
+            let probeEnd = min(metadata.duration, curEnd + maxExt + 1.0)
+            if let probeSamples = try? await VideoInspector.extractAudioPCM16kMono(
+                from: playableURL,
+                start: probeStart,
+                end: probeEnd
+            ) {
+                let (refinedStart, refinedEnd) = AudioVADChunker.refineClipBounds(
+                    samples: probeSamples,
+                    sampleRate: 16_000,
+                    windowOrigin: probeStart,
+                    clipStart: clips[i].startTime,
+                    clipEnd: curEnd,
+                    videoDuration: metadata.duration,
+                    maxEndExtension: maxExt
+                )
+                clips[i].startTime = refinedStart
+                clips[i].endTime = refinedEnd
+                clips[i].segments = Gemma4ClipAnalyzer.extractSegmentsForClip(
+                    allSegments: transcript.segments,
+                    startTime: refinedStart,
+                    endTime: refinedEnd
+                )
+            }
+        }
+
         // Stage 3: On-device AI Active-Speaker 9:16 Auto-Reframing (RF-DETR Nano on ANE)
         let totalClipCount = max(1, clips.count)
         if config.enableAutoReframe && config.aspectRatio != .original {

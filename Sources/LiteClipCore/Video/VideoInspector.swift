@@ -262,8 +262,8 @@ public enum VideoInspector {
         let asset = AVURLAsset(url: url)
         let generator = AVAssetImageGenerator(asset: asset)
         generator.appliesPreferredTrackTransform = true
-        generator.requestedTimeToleranceBefore = CMTime(seconds: 0.12, preferredTimescale: 600)
-        generator.requestedTimeToleranceAfter = CMTime(seconds: 0.12, preferredTimescale: 600)
+        generator.requestedTimeToleranceBefore = .zero
+        generator.requestedTimeToleranceAfter = .zero
         generator.maximumSize = CGSize(width: maxDimension, height: maxDimension)
 
         let clipDur = max(0.1, end - start)
@@ -284,8 +284,10 @@ public enum VideoInspector {
             try Task.checkCancellation()
             let cm = CMTime(seconds: start + rel, preferredTimescale: 600)
             do {
-                let (cgImage, _) = try await generator.image(at: cm)
-                results.append((rel, cgImage))
+                let (cgImage, actualTime) = try await generator.image(at: cm)
+                let actualSec = CMTimeGetSeconds(actualTime)
+                let accurateRel = actualSec.isFinite ? max(0, actualSec - start) : rel
+                results.append((accurateRel, cgImage))
             } catch {
                 continue
             }
