@@ -445,9 +445,9 @@ struct LiteClipCLI {
         Common options for `run`:
           --out <dir>            Output directory for finished shorts and manifest.json
           --clips <n>            Max viral clips to generate (default: 3)
-          --length <preset>      Target clip length preset: 15s | 30s | 60s | auto (default: 15s)
-          --min-sec <sec>        Override min clip duration in seconds (default: 10)
-          --max-sec <sec>        Override max clip duration in seconds (default: 20)
+          --length <preset>      Target clip length preset: 15s | 30s | 60s | auto (default: auto)
+          --min-sec <sec>        Override min clip duration in seconds (default: 15)
+          --max-sec <sec>        Override max clip duration in seconds (default: 60)
           --style <style>        Dynamic subtitle style: pop | pill | neon | minimal (default: pop)
           --aspect <ratio>       Output aspect: 9:16 | 4:5 | 1:1 | original (default: 9:16)
           --llm <id>             LLM for clip selection: gemma4-31b | gemma4-26b (default: gemma4-31b)

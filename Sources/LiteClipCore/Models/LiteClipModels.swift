@@ -505,8 +505,8 @@ public struct PipelineConfig: Codable, Sendable {
 
     public init(
         maxClips: Int = 3,
-        minClipSeconds: Double = ClipLengthPreset.short15s.minSeconds,
-        maxClipSeconds: Double = ClipLengthPreset.short15s.maxSeconds,
+        minClipSeconds: Double = ClipLengthPreset.auto.minSeconds,
+        maxClipSeconds: Double = ClipLengthPreset.auto.maxSeconds,
         subtitleStyle: SubtitleStyle = .viralPop,
         aspectRatio: AspectRatioPreset = .vertical9x16,
         enableAutoReframe: Bool = true,

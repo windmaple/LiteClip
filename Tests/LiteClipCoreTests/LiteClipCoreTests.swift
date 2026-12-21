@@ -228,9 +228,9 @@ final class LiteClipCoreTests: XCTestCase {
 
         var cfg = PipelineConfig()
         XCTAssertEqual(cfg.llmModel, .gemma4_31B_GPU)
-        XCTAssertEqual(cfg.lengthPreset, .short15s)
-        XCTAssertEqual(cfg.minClipSeconds, 10)
-        XCTAssertEqual(cfg.maxClipSeconds, 20)
+        XCTAssertEqual(cfg.lengthPreset, .auto)
+        XCTAssertEqual(cfg.minClipSeconds, 15)
+        XCTAssertEqual(cfg.maxClipSeconds, 60)
         cfg.lengthPreset = .medium30s
         XCTAssertEqual(cfg.minClipSeconds, 20)
         XCTAssertEqual(cfg.maxClipSeconds, 40)
