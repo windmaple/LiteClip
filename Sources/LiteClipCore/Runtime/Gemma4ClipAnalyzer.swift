@@ -19,6 +19,7 @@ public final class Gemma4ClipAnalyzer: @unchecked Sendable {
     private let lock = NSLock()
     private var engineHandle: OpaquePointer?
     private var loadedModelID: String?
+    private var loadedMaxTokens: Int = 16384
     private var activeBackend: HardwareBackend = .gpu
 
     public init() {}
@@ -68,62 +69,81 @@ public final class Gemma4ClipAnalyzer: @unchecked Sendable {
         progress?(0.85, "Loading \(spec.displayName) on \(targetBackend.badgeLabel)...")
 
         let cacheDir = ModelRegistry.shared.cacheDir(for: spec.id).path
-        let maxTokens = option.maxTokens
         let enableMTP = option.supportsSpeculativeDecoding
+        let tokenLadder: [Int] = {
+            var candidates = [option.maxTokens, 8192, 6144, 4096]
+            candidates = candidates.filter { $0 <= option.maxTokens }
+            var unique: [Int] = []
+            for v in candidates where !unique.contains(v) { unique.append(v) }
+            return unique
+        }()
 
-        let handle: OpaquePointer = try await Task.detached(priority: .userInitiated) {
-            var settings: OpaquePointer?
-            let backendStr = useNPU ? "npu" : "gpu"
-            try Self.check(
-                litert_lm_engine_settings_create(modelURL.path, backendStr, nil, nil, &settings),
-                "litert_lm_engine_settings_create(\(backendStr))"
-            )
-            guard let settings else {
-                throw Gemma4AnalyzerError.runtimeError("Failed to allocate LiteRT-LM settings.")
-            }
-            defer { litert_lm_engine_settings_delete(settings) }
-
-            if let dispatchDirPath {
+        let (handle, actualMaxTokens): (OpaquePointer, Int) = try await Task.detached(priority: .userInitiated) {
+            var lastError: Error?
+            for candidateTokens in tokenLadder {
+                var settings: OpaquePointer?
+                let backendStr = useNPU ? "npu" : "gpu"
                 try Self.check(
-                    litert_lm_engine_settings_set_litert_dispatch_lib_dir(settings, dispatchDirPath),
-                    "litert_lm_engine_settings_set_litert_dispatch_lib_dir"
+                    litert_lm_engine_settings_create(modelURL.path, backendStr, nil, nil, &settings),
+                    "litert_lm_engine_settings_create(\(backendStr))"
                 )
-            }
-            try Self.check(
-                litert_lm_engine_settings_set_cache_dir(settings, cacheDir),
-                "litert_lm_engine_settings_set_cache_dir"
-            )
-            try Self.check(
-                litert_lm_engine_settings_set_max_num_tokens(settings, Int32(maxTokens)),
-                "litert_lm_engine_settings_set_max_num_tokens"
-            )
-
-            // Enable MTP speculative decoding for supported models (Gemma 4 E2B ANE, Gemma 4 26B-A4B GPU)
-            if enableMTP {
-                var specConfig: OpaquePointer?
-                if litert_lm_speculative_decoding_config_create(&specConfig) == kLiteRtLmStatusOk,
-                   let specConfig {
-                    defer { litert_lm_speculative_decoding_config_delete(specConfig) }
-                    _ = litert_lm_speculative_decoding_config_set_mode(specConfig, kLiteRtLmSpeculativeDecodingModeOn)
-                    _ = litert_lm_engine_settings_set_speculative_decoding_config(settings, specConfig)
+                guard let settings else {
+                    throw Gemma4AnalyzerError.runtimeError("Failed to allocate LiteRT-LM settings.")
                 }
-            }
+                defer { litert_lm_engine_settings_delete(settings) }
 
-            var engine: OpaquePointer?
-            try Self.check(
-                litert_lm_engine_create(settings, &engine),
-                "litert_lm_engine_create(\(spec.id)-\(backendStr))"
-            )
-            guard let engine else {
-                throw Gemma4AnalyzerError.runtimeError("LiteRT-LM engine returned NULL for \(spec.displayName).")
+                if let dispatchDirPath {
+                    try Self.check(
+                        litert_lm_engine_settings_set_litert_dispatch_lib_dir(settings, dispatchDirPath),
+                        "litert_lm_engine_settings_set_litert_dispatch_lib_dir"
+                    )
+                }
+                try Self.check(
+                    litert_lm_engine_settings_set_cache_dir(settings, cacheDir),
+                    "litert_lm_engine_settings_set_cache_dir"
+                )
+                try Self.check(
+                    litert_lm_engine_settings_set_max_num_tokens(settings, Int32(candidateTokens)),
+                    "litert_lm_engine_settings_set_max_num_tokens"
+                )
+                // Use ringbuffers for local sliding-window attention layers (dramatically lowers KV-cache VRAM on Gemma 4 26B/31B)
+                if !useNPU {
+                    _ = litert_lm_engine_settings_set_use_ringbuffers_local_attention(settings, true)
+                }
+
+                // Enable MTP speculative decoding for supported models (Gemma 4 26B-A4B, Gemma 4 31B)
+                if enableMTP {
+                    var specConfig: OpaquePointer?
+                    if litert_lm_speculative_decoding_config_create(&specConfig) == kLiteRtLmStatusOk,
+                       let specConfig {
+                        defer { litert_lm_speculative_decoding_config_delete(specConfig) }
+                        _ = litert_lm_speculative_decoding_config_set_mode(specConfig, kLiteRtLmSpeculativeDecodingModeOn)
+                        _ = litert_lm_engine_settings_set_speculative_decoding_config(settings, specConfig)
+                    }
+                }
+
+                var engine: OpaquePointer?
+                let status = litert_lm_engine_create(settings, &engine)
+                if status == kLiteRtLmStatusOk, let engine {
+                    return (engine, candidateTokens)
+                }
+                let detail = litert_lm_get_last_error_message().map { String(cString: $0) } ?? "status \(status.rawValue)"
+                let err = Gemma4AnalyzerError.runtimeError("litert_lm_engine_create(\(spec.id)-\(backendStr)) failed: \(detail)")
+                lastError = err
+                // Automatically step down context length if GPU memory budget was exceeded
+                if detail.localizedCaseInsensitiveContains("resource_exhausted") || detail.localizedCaseInsensitiveContains("Not enough GPU memory") {
+                    continue
+                }
+                throw err
             }
-            return engine
+            throw lastError ?? Gemma4AnalyzerError.runtimeError("LiteRT-LM engine failed to initialize for \(spec.displayName).")
         }.value
 
         lock.lock()
         let old = engineHandle
         engineHandle = handle
         loadedModelID = spec.id
+        loadedMaxTokens = actualMaxTokens
         activeBackend = targetBackend
         lock.unlock()
         if let old {
@@ -151,7 +171,13 @@ public final class Gemma4ClipAnalyzer: @unchecked Sendable {
             progress?(frac * 0.25, msg)
         })
 
-        let maxPromptChars = config.llmModel.maxPromptChars
+        // Scale transcript window size to the actual allocated KV context so we never overflow context
+        // when GPU memory budget stepped down maxTokens (e.g. 16384 -> 8192).
+        lock.lock()
+        let effectiveTokens = loadedMaxTokens
+        lock.unlock()
+        let budgetRatio = Double(max(4096, effectiveTokens - 2048)) / Double(max(4096, config.llmModel.maxTokens - 2048))
+        let maxPromptChars = max(7_500, Int(Double(config.llmModel.maxPromptChars) * min(1.0, budgetRatio)))
         let windows = Self.partitionSegmentsIntoWindows(transcript.segments, maxChars: maxPromptChars)
 
         var rawCandidates: [ViralClipCandidate] = []
