@@ -180,7 +180,7 @@ struct LiteClipCLI {
         if let v = flagValue(args, "--max-sec").flatMap(Double.init) { config.maxClipSeconds = v }
         if let rawLLM = flagValue(args, "--llm") ?? flagValue(args, "--gemma") {
             guard let parsed = ClipLLMOption.parseCLI(rawLLM) else {
-                throw CLIError("Unknown LLM '\(rawLLM)'. Supported: gemma4-26b-a4b-gpu, gemma4-31b-gpu")
+                throw CLIError("Unknown LLM '\(rawLLM)'. Supported: gemma4-31b-gpu")
             }
             config.llmModel = parsed
         }
@@ -344,7 +344,7 @@ struct LiteClipCLI {
         if let a = flagValue(args, "--aspect"), let ar = AspectRatioPreset(rawValue: a) { config.aspectRatio = ar }
         if let rawLLM = flagValue(args, "--llm") ?? flagValue(args, "--gemma") {
             guard let parsed = ClipLLMOption.parseCLI(rawLLM) else {
-                throw CLIError("Unknown LLM '\(rawLLM)'. Supported: gemma4-26b-a4b-gpu, gemma4-31b-gpu")
+                throw CLIError("Unknown LLM '\(rawLLM)'. Supported: gemma4-31b-gpu")
             }
             config.llmModel = parsed
         }
@@ -429,29 +429,28 @@ struct LiteClipCLI {
         LiteClip CLI - On-device AI short video generator powered by LiteRT & Core AI (ANE + Metal GPU)
 
         Usage:
-          liteclip-cli run <video> [options]          Full pipeline: Qwen3-ASR 0.6B (ANE) -> Gemma 4 (GPU) -> RF-DETR (ANE) -> render
+          liteclip-cli run <video> [options]          Full pipeline: Qwen3-ASR 0.6B (ANE) -> Gemma 4 31B (GPU) -> RF-DETR (ANE) -> render
           liteclip-cli models [options]               List, download, or remove on-device models
           liteclip-cli transcribe <video> [options]   Debug Stage 1: Qwen3-ASR 0.6B (ANE via Core AI)
-          liteclip-cli analyze <transcript.json>      Debug Stage 2: Gemma 4 26B-A4B / 31B (Metal GPU) viral clip finder
+          liteclip-cli analyze <transcript.json>      Debug Stage 2: Gemma 4 31B (Metal GPU) viral clip finder
           liteclip-cli track <video> [options]        Debug Stage 3: RF-DETR Nano 320 (ANE) active speaker reframing
           liteclip-cli render <video> [options]       Debug Stage 4: 9:16 crop + dynamic subtitle burn-in
 
         Model management (`liteclip-cli models`):
           --download-all         Download the default 3-model stack (Gemma 4 31B, Qwen3-ASR 0.6B ANE, RF-DETR Nano ANE)
-          --download <model_id>  Download a specific model (gemma4-31b-gpu, gemma4-26b-a4b-gpu, qwen3-asr-0.6b-ane, rfdetr-nano-ane)
+          --download <model_id>  Download a specific model (gemma4-31b-gpu, qwen3-asr-0.6b-ane, rfdetr-nano-ane)
           --remove <model_id>    Remove a LiteClip-downloaded model and its compiled cache
           --remove-all           Remove all LiteClip-owned downloaded models and caches
 
         Common options for `run`:
           --out <dir>            Output directory for finished shorts and manifest.json
-          --clips <n>            Max viral clips to generate (default: 3)
+          --clips <n>            Max viral clips to generate (1-4, default: 3)
           --length <preset>      Target clip length preset: 15s | 30s | 60s | auto (default: auto)
           --min-sec <sec>        Override min clip duration in seconds (default: 15)
           --max-sec <sec>        Override max clip duration in seconds (default: 60)
           --style <style>        Dynamic subtitle style: pop | pill | neon | minimal (default: pop)
           --aspect <ratio>       Output aspect: 9:16 | 4:5 | 1:1 | original (default: 9:16)
-          --llm <id>             LLM for clip selection: gemma4-31b | gemma4-26b (default: gemma4-31b)
-          --focus <text>         Optional editorial instructions for Gemma 4
+          --focus <text>         Optional editorial instructions for Gemma 4 31B
           --no-reframe           Skip RF-DETR active speaker tracking (center crop)
           --fps <n>              Frame sampling rate for RF-DETR tracking (default: 4.0)
         """)

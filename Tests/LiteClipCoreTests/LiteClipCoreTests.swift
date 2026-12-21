@@ -205,17 +205,16 @@ final class LiteClipCoreTests: XCTestCase {
     }
 
     func testModelStackAndClipLengthPresets() {
-        XCTAssertEqual(ClipLLMOption.allCases, [.gemma4_31B_GPU, .gemma4_26B_A4B_GPU])
+        XCTAssertEqual(ClipLLMOption.allCases, [.gemma4_31B_GPU])
         XCTAssertEqual(ClipLLMOption.parseCLI("gemma4"), .gemma4_31B_GPU)
-        XCTAssertEqual(ClipLLMOption.parseCLI("gemma4-26b"), .gemma4_26B_A4B_GPU)
-        XCTAssertEqual(ClipLLMOption.parseCLI("gemma4-27b"), .gemma4_26B_A4B_GPU)
         XCTAssertEqual(ClipLLMOption.parseCLI("31b"), .gemma4_31B_GPU)
         XCTAssertEqual(ClipLLMOption.parseCLI("gemma4-31b"), .gemma4_31B_GPU)
+        XCTAssertNil(ClipLLMOption.parseCLI("gemma4-26b"))
         XCTAssertNil(ClipLLMOption.parseCLI("qwen4"))
 
-        XCTAssertEqual(LiteClipModelSpec.spec(withID: "gemma4-26b-a4b-gpu")?.repoID, "litert-community/gemma-4-26B-A4B-it-litert-lm")
         XCTAssertEqual(LiteClipModelSpec.spec(withID: "gemma4-31b-gpu")?.repoID, "litert-community/gemma-4-31B-it-litert-lm")
         XCTAssertEqual(LiteClipModelSpec.spec(withID: "gemma4-31b-gpu")?.fileName, "gemma-4-31B-it-gpu.litertlm")
+        XCTAssertNil(LiteClipModelSpec.spec(withID: "gemma4-26b-a4b-gpu"))
         XCTAssertEqual(LiteClipModelSpec.spec(withID: "qwen3-asr-0.6b-ane")?.repoID, "Ray00000/Qwen3-ASR-0.6B-CoreAI-ANE")
         XCTAssertEqual(LiteClipModelSpec.spec(withID: "qwen3-asr-0.6b-ane")?.preferredBackend, .ane)
         XCTAssertTrue(LiteClipModelSpec.qwen3ASR06BANE.isDirectoryBundle)

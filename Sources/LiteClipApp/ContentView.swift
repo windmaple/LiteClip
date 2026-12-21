@@ -571,10 +571,14 @@ struct ContentView: View {
                                 Text(preset.displayName).tag(preset)
                             }
                         }
-                        Picker("Clip LLM", selection: $vm.config.llmModel) {
-                            ForEach(ClipLLMOption.allCases) { opt in
-                                Text(opt.displayName).tag(opt)
-                            }
+                        HStack {
+                            Text("Clip LLM")
+                                .font(.system(size: 12))
+                                .foregroundColor(.white.opacity(0.75))
+                            Spacer()
+                            Text(vm.config.llmModel.displayName)
+                                .font(.system(size: 12, weight: .semibold))
+                                .foregroundColor(.white)
                         }
                         Toggle("AI Active-Speaker Reframe", isOn: $vm.config.enableAutoReframe)
                     }

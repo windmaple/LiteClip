@@ -14,7 +14,7 @@ public enum Gemma4AnalyzerError: LocalizedError {
 }
 
 /// On-device viral clip discovery, virality scoring, hook generation, and keyword extraction
-/// powered by `litert-community/gemma-4-26B-A4B-it-litert-lm` on Metal GPU with MTP speculative decoding.
+/// powered by `litert-community/gemma-4-31B-it-litert-lm` on Metal GPU with MTP speculative decoding.
 public final class Gemma4ClipAnalyzer: @unchecked Sendable {
     private let lock = NSLock()
     private var engineHandle: OpaquePointer?

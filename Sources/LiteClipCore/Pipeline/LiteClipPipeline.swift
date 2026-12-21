@@ -27,7 +27,7 @@ public struct PipelineResult: Codable, Sendable {
 
 /// Orchestrates the complete on-device LiteClip pipeline:
 /// 1. Qwen3-ASR 0.6B (ANE via Apple Core AI) -> timed transcript + word alignment
-/// 2. Gemma 4 26B-A4B (Metal GPU via LiteRT-LM) -> viral clip discovery, scoring, hooks & highlight keywords
+/// 2. Gemma 4 31B (Metal GPU via LiteRT-LM) -> viral clip discovery, scoring, hooks & highlight keywords
 /// 3. RF-DETR Nano 320 (ANE via LiteRT C API Core AI) -> 9:16 active-speaker reframing trajectory
 /// 4. Hardware VideoToolbox + CoreImage -> finished 9:16 short videos with dynamic word-by-word subtitles
 public final class LiteClipPipeline: @unchecked Sendable {
@@ -68,7 +68,7 @@ public final class LiteClipPipeline: @unchecked Sendable {
         // Release ASR weights before loading Gemma 4 + RF-DETR to keep unified memory low
         asrEngine.unload()
 
-        // Stage 2: On-device Viral Clip Selection (Gemma 4 26B-A4B via LiteRT-LM on Metal GPU)
+        // Stage 2: On-device Viral Clip Selection (Gemma 4 31B via LiteRT-LM on Metal GPU)
         let llmBackendHint = config.llmModel.preferredBackend
         let (discoveredClips, gemmaBackend, _) = try await gemmaAnalyzer.findViralClips(
             in: transcript,
