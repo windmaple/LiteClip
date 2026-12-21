@@ -156,15 +156,15 @@ public struct LiteClipModelSpec: Identifiable, Hashable, Sendable {
     public static var defaultStack: [LiteClipModelSpec] {
         let supportsANE = ModelRegistry.supportsAppleCoreAIANE
         return [
-            .gemma4_26B_A4B_GPU,
+            .gemma4_31B_GPU,
             .qwen3ASR06BANE,
             supportsANE ? .rfdetrNanoANE : .rfdetrNanoGPU
         ]
     }
 
     public static let allSpecs: [LiteClipModelSpec] = [
-        .gemma4_26B_A4B_GPU,
         .gemma4_31B_GPU,
+        .gemma4_26B_A4B_GPU,
         .qwen3ASR06BANE,
         .rfdetrNanoANE
     ]

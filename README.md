@@ -15,7 +15,7 @@ An on-device macOS app and debugging CLI for turning long videos into finished 9
 LiteClip runs a 4-stage sequential pipeline completely on-device (unloading each model before loading the next to keep Apple Silicon unified memory usage low):
 
 1. **Speech transcription (ANE)** - Extracts 16 kHz mono audio, splits it on real spoken pauses via energy VAD, and transcribes each window with `Qwen3-ASR 0.6B` on the Apple Neural Engine (~16-20x real-time via macOS 27 `CoreAI.framework`). Sentence splits snap to acoustic valleys and stitch across VAD seams with word-level timing alignment.
-2. **Viral clip selection & boundary refinement (Metal GPU)** - Feeds the timestamped transcript to `Gemma 4 26B-A4B` (or `Gemma 4 31B`) via LiteRT-LM with Multi-Token Prediction (MTP) speculative decoding and local-attention ringbuffers. Selected clips are scored (0-100 across Hook, Flow, Engagement, and Shareability), snapped to sentence-complete pause boundaries, and refined against the audio waveform so sentences never cut off mid-word.
+2. **Viral clip selection & boundary refinement (Metal GPU)** - Feeds the timestamped transcript to `Gemma 4 31B` (default) or `Gemma 4 26B-A4B` via LiteRT-LM with Multi-Token Prediction (MTP) speculative decoding and local-attention ringbuffers. Selected clips are scored (0-100 across Hook, Flow, Engagement, and Shareability), snapped to sentence-complete pause boundaries, and refined against the audio waveform so sentences never cut off mid-word.
 3. **Active-speaker auto-reframing (ANE)** - Scans every frame of each selected clip via `AVAssetReader` for exact-frame studio shot-cut detection, runs `RF-DETR Nano 320` on the Apple Neural Engine (~15 ms/frame) on every cut frame and at 4 FPS, and builds a zero-lag centered 9:16 crop trajectory with tripod stabilization.
 4. **Hardware rendering & dynamic subtitles (VideoToolbox + CoreImage)** - Composites the tracked 9:16 crop with word-by-word animated captions (4 styles) and exports hardware-encoded H.264 `.mp4` + `.srt` files with smooth audio edge fades.
 
@@ -24,8 +24,8 @@ LiteClip runs a 4-stage sequential pipeline completely on-device (unloading each
 | Stage | Model | Hardware | Purpose |
 | :--- | :--- | :--- | :--- |
 | **ASR (Transcription)** | [`Ray00000/Qwen3-ASR-0.6B-CoreAI-ANE`](https://huggingface.co/Ray00000/Qwen3-ASR-0.6B-CoreAI-ANE) (`v1/qwen3-asr-0.6b`, ~773 MB) | **ANE** (macOS 27 Core AI) | Fast (~16-20x real-time) multilingual speech-to-text with pause-driven VAD & word timing alignment |
-| **LLM (Default - MoE)** | [`litert-community/gemma-4-26B-A4B-it-litert-lm`](https://huggingface.co/litert-community/gemma-4-26B-A4B-it-litert-lm) (`gemma-4-26B-A4B-it-gpu.litertlm`, 16.7 GB) | **Metal GPU** (LiteRT-LM + MTP) | Fast Gemma 4 26B MoE (4B active) viral clip selection, 0-100 scoring, hooks, and keywords |
-| **LLM (Dense 31B)** | [`litert-community/gemma-4-31B-it-litert-lm`](https://huggingface.co/litert-community/gemma-4-31B-it-litert-lm) (`gemma-4-31B-it-gpu.litertlm`, 20.1 GB) | **Metal GPU** (LiteRT-LM + MTP) | Highest-quality Gemma 4 31B dense model with MTP speculative decoding & up to 256K context (32GB+ Macs) |
+| **LLM (Default - Dense 31B)** | [`litert-community/gemma-4-31B-it-litert-lm`](https://huggingface.co/litert-community/gemma-4-31B-it-litert-lm) (`gemma-4-31B-it-gpu.litertlm`, 20.1 GB) | **Metal GPU** (LiteRT-LM + MTP) | Highest-quality Gemma 4 31B dense model with MTP speculative decoding & up to 256K context (32GB+ Macs) |
+| **LLM (Fast MoE)** | [`litert-community/gemma-4-26B-A4B-it-litert-lm`](https://huggingface.co/litert-community/gemma-4-26B-A4B-it-litert-lm) (`gemma-4-26B-A4B-it-gpu.litertlm`, 16.7 GB) | **Metal GPU** (LiteRT-LM + MTP) | Fast Gemma 4 26B MoE (4B active) viral clip selection, 0-100 scoring, hooks, and keywords |
 | **Vision (Auto-Reframe)** | [`litert-community/MediaPipe-ObjectDetector-RFDETR-Nano`](https://huggingface.co/litert-community/MediaPipe-ObjectDetector-RFDETR-Nano) (`rfdetr_nano_ane_apple_silicon_320_q100.tflite`) | **ANE** | 100% single-partition ANE active speaker & subject tracking + exact-frame shot-cut detection (~15 ms/frame) |
 
 ## Features
@@ -59,7 +59,7 @@ You can run via `swift run liteclip-cli ...` or directly via `./LiteClip.app/Con
 ./LiteClip.app/Contents/MacOS/liteclip-cli models --remove gemma4-26b-a4b-gpu
 ./LiteClip.app/Contents/MacOS/liteclip-cli models --remove-all
 
-# 2. Full end-to-end LiteClip pipeline (default: Gemma 4 26B-A4B; optional: --llm gemma4-31b)
+# 2. Full end-to-end LiteClip pipeline (default: Gemma 4 31B; optional: --llm gemma4-26b)
 ./LiteClip.app/Contents/MacOS/liteclip-cli run long_podcast.mp4 \
   --out ./shorts_out \
   --clips 3 \

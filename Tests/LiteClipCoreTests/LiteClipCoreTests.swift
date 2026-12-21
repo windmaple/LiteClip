@@ -205,8 +205,8 @@ final class LiteClipCoreTests: XCTestCase {
     }
 
     func testModelStackAndClipLengthPresets() {
-        XCTAssertEqual(ClipLLMOption.allCases, [.gemma4_26B_A4B_GPU, .gemma4_31B_GPU])
-        XCTAssertEqual(ClipLLMOption.parseCLI("gemma4"), .gemma4_26B_A4B_GPU)
+        XCTAssertEqual(ClipLLMOption.allCases, [.gemma4_31B_GPU, .gemma4_26B_A4B_GPU])
+        XCTAssertEqual(ClipLLMOption.parseCLI("gemma4"), .gemma4_31B_GPU)
         XCTAssertEqual(ClipLLMOption.parseCLI("gemma4-26b"), .gemma4_26B_A4B_GPU)
         XCTAssertEqual(ClipLLMOption.parseCLI("gemma4-27b"), .gemma4_26B_A4B_GPU)
         XCTAssertEqual(ClipLLMOption.parseCLI("31b"), .gemma4_31B_GPU)
@@ -227,7 +227,7 @@ final class LiteClipCoreTests: XCTestCase {
         XCTAssertEqual(Gemma4ClipAnalyzer.clipsWantedPerWindow(maxClips: 4, totalWindows: 2), 3)
 
         var cfg = PipelineConfig()
-        XCTAssertEqual(cfg.llmModel, .gemma4_26B_A4B_GPU)
+        XCTAssertEqual(cfg.llmModel, .gemma4_31B_GPU)
         XCTAssertEqual(cfg.lengthPreset, .short15s)
         XCTAssertEqual(cfg.minClipSeconds, 10)
         XCTAssertEqual(cfg.maxClipSeconds, 20)

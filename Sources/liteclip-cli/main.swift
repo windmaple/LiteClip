@@ -437,8 +437,8 @@ struct LiteClipCLI {
           liteclip-cli render <video> [options]       Debug Stage 4: 9:16 crop + dynamic subtitle burn-in
 
         Model management (`liteclip-cli models`):
-          --download-all         Download the default 3-model stack (Gemma 4 26B-A4B, Qwen3-ASR 0.6B ANE, RF-DETR Nano ANE)
-          --download <model_id>  Download a specific model (gemma4-26b-a4b-gpu, gemma4-31b-gpu, qwen3-asr-0.6b-ane, rfdetr-nano-ane)
+          --download-all         Download the default 3-model stack (Gemma 4 31B, Qwen3-ASR 0.6B ANE, RF-DETR Nano ANE)
+          --download <model_id>  Download a specific model (gemma4-31b-gpu, gemma4-26b-a4b-gpu, qwen3-asr-0.6b-ane, rfdetr-nano-ane)
           --remove <model_id>    Remove a LiteClip-downloaded model and its compiled cache
           --remove-all           Remove all LiteClip-owned downloaded models and caches
 
@@ -450,7 +450,7 @@ struct LiteClipCLI {
           --max-sec <sec>        Override max clip duration in seconds (default: 20)
           --style <style>        Dynamic subtitle style: pop | pill | neon | minimal (default: pop)
           --aspect <ratio>       Output aspect: 9:16 | 4:5 | 1:1 | original (default: 9:16)
-          --llm <id>             LLM for clip selection: gemma4-26b | gemma4-31b (default: gemma4-26b)
+          --llm <id>             LLM for clip selection: gemma4-31b | gemma4-26b (default: gemma4-31b)
           --focus <text>         Optional editorial instructions for Gemma 4
           --no-reframe           Skip RF-DETR active speaker tracking (center crop)
           --fps <n>              Frame sampling rate for RF-DETR tracking (default: 4.0)

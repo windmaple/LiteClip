@@ -360,58 +360,58 @@ public enum AspectRatioPreset: String, CaseIterable, Identifiable, Codable, Send
 }
 
 public enum ClipLLMOption: String, CaseIterable, Identifiable, Codable, Sendable {
-    case gemma4_26B_A4B_GPU = "gemma4-26b-a4b-gpu"
     case gemma4_31B_GPU = "gemma4-31b-gpu"
+    case gemma4_26B_A4B_GPU = "gemma4-26b-a4b-gpu"
 
     public var id: String { rawValue }
 
     public var displayName: String {
         switch self {
-        case .gemma4_26B_A4B_GPU: return "Gemma 4 26B-A4B (Metal GPU)"
         case .gemma4_31B_GPU: return "Gemma 4 31B (Metal GPU)"
+        case .gemma4_26B_A4B_GPU: return "Gemma 4 26B-A4B (Metal GPU)"
         }
     }
 
     public var shortName: String {
         switch self {
-        case .gemma4_26B_A4B_GPU: return "Gemma 4 26B-A4B"
         case .gemma4_31B_GPU: return "Gemma 4 31B"
+        case .gemma4_26B_A4B_GPU: return "Gemma 4 26B-A4B"
         }
     }
 
     public var preferredBackend: HardwareBackend {
         switch self {
-        case .gemma4_26B_A4B_GPU, .gemma4_31B_GPU: return .gpu
+        case .gemma4_31B_GPU, .gemma4_26B_A4B_GPU: return .gpu
         }
     }
 
     public var maxTokens: Int {
         switch self {
-        case .gemma4_26B_A4B_GPU, .gemma4_31B_GPU: return 16384
+        case .gemma4_31B_GPU, .gemma4_26B_A4B_GPU: return 16384
         }
     }
 
     public var maxPromptChars: Int {
         switch self {
-        case .gemma4_26B_A4B_GPU, .gemma4_31B_GPU: return 36_000
+        case .gemma4_31B_GPU, .gemma4_26B_A4B_GPU: return 36_000
         }
     }
 
     public var supportsSpeculativeDecoding: Bool {
         switch self {
-        case .gemma4_26B_A4B_GPU, .gemma4_31B_GPU: return true
+        case .gemma4_31B_GPU, .gemma4_26B_A4B_GPU: return true
         }
     }
 
-    /// Parses canonical IDs as well as convenient CLI aliases (e.g. `gemma4`, `26b`, `31b`).
+    /// Parses canonical IDs as well as convenient CLI aliases (e.g. `gemma4`, `31b`, `26b`).
     public static func parseCLI(_ raw: String) -> ClipLLMOption? {
         let key = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         if let exact = ClipLLMOption(rawValue: key) { return exact }
         switch key {
-        case "gemma4", "26b", "26b-a4b", "gemma4-26b", "gemma4-26b-a4b", "27b", "e27b", "gemma4-27b", "gemma4-e27b":
-            return .gemma4_26B_A4B_GPU
-        case "31b", "gemma4-31b", "gemma4-31b-it":
+        case "gemma4", "31b", "gemma4-31b", "gemma4-31b-it":
             return .gemma4_31B_GPU
+        case "26b", "26b-a4b", "gemma4-26b", "gemma4-26b-a4b", "27b", "e27b", "gemma4-27b", "gemma4-e27b":
+            return .gemma4_26B_A4B_GPU
         default:
             return nil
         }
@@ -511,7 +511,7 @@ public struct PipelineConfig: Codable, Sendable {
         aspectRatio: AspectRatioPreset = .vertical9x16,
         enableAutoReframe: Bool = true,
         reframeSampleFPS: Double = 4.0,
-        llmModel: ClipLLMOption = .gemma4_26B_A4B_GPU,
+        llmModel: ClipLLMOption = .gemma4_31B_GPU,
         customFocusPrompt: String = "",
         exportAllImmediately: Bool = true
     ) {

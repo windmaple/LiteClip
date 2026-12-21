@@ -40,7 +40,7 @@ public final class Gemma4ClipAnalyzer: @unchecked Sendable {
     }
 
     public func ensureLoaded(
-        option: ClipLLMOption = .gemma4_26B_A4B_GPU,
+        option: ClipLLMOption = .gemma4_31B_GPU,
         progress: (@Sendable (Double, String) -> Void)? = nil
     ) async throws -> (spec: LiteClipModelSpec, backend: HardwareBackend) {
         let spec = ModelRegistry.shared.spec(for: option)
