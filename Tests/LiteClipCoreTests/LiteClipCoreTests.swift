@@ -218,7 +218,6 @@ final class LiteClipCoreTests: XCTestCase {
         XCTAssertEqual(LiteClipModelSpec.spec(withID: "qwen3-asr-0.6b")?.repoID, "litert-community/Qwen3-ASR-0.6B")
         XCTAssertEqual(LiteClipModelSpec.spec(withID: "qwen3-asr-0.6b")?.fileName, "qwen3_asr_0.6b_5s_i8.litertlm")
         XCTAssertEqual(LiteClipModelSpec.spec(withID: "qwen3-asr-0.6b")?.preferredBackend, .gpu)
-        XCTAssertFalse(LiteClipModelSpec.qwen3ASR06B.isDirectoryBundle)
 
         // Verify 5-second overlapping ASR window seam merging (including chopped edge words & CJK)
         let mergedChopped = Qwen3ASREngine.mergeOverlappingTranscripts(
@@ -278,7 +277,6 @@ final class LiteClipCoreTests: XCTestCase {
             fileName: "dummy.litertlm",
             preferredBackend: .gpu,
             estimatedBytes: 1_500_000,
-            minimumMacOSMajor: 15,
             notes: "Temporary test model"
         )
         let registry = ModelRegistry.shared

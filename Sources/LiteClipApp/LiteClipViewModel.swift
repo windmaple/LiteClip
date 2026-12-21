@@ -25,8 +25,6 @@ public final class LiteClipViewModel: ObservableObject {
     @Published public var clips: [ViralClipCandidate] = []
     @Published public var selectedClipID: UUID?
     @Published public var lastGemmaBackend: HardwareBackend = .gpu
-    @Published public var lastVisionBackend: HardwareBackend = ModelRegistry.supportsAppleCoreAIANE ? .ane : .gpu
-    @Published public var lastTotalElapsedSeconds: Double?
 
     // Single-clip re-export state
     @Published public var isExportingSingle: Bool = false
@@ -34,7 +32,6 @@ public final class LiteClipViewModel: ObservableObject {
     @Published public var singleExportMessage: String = ""
 
     // Model Cache Status
-    @Published public var cachedModelIDs: Set<String> = []
     @Published public var modelCacheLocations: [String: ModelCacheLocation] = [:]
     @Published public var totalOwnedStorageBytes: Int64 = 0
     @Published public var isDownloadingModels: Bool = false
@@ -61,16 +58,10 @@ public final class LiteClipViewModel: ObservableObject {
     }
 
     public func refreshModelCacheStatus() {
-        var found: Set<String> = []
         var locations: [String: ModelCacheLocation] = [:]
         for spec in LiteClipModelSpec.allSpecs {
-            let loc = ModelRegistry.shared.cacheLocation(for: spec)
-            locations[spec.id] = loc
-            if loc.isAvailable {
-                found.insert(spec.id)
-            }
+            locations[spec.id] = ModelRegistry.shared.cacheLocation(for: spec)
         }
-        cachedModelIDs = found
         modelCacheLocations = locations
         totalOwnedStorageBytes = ModelRegistry.shared.totalOwnedStorageBytes()
     }
@@ -97,7 +88,6 @@ public final class LiteClipViewModel: ObservableObject {
         transcript = nil
         clips = []
         selectedClipID = nil
-        lastTotalElapsedSeconds = nil
 
         let baseName = url.deletingPathExtension().lastPathComponent
         let timestamp = Self.folderDateStamp()
@@ -163,10 +153,6 @@ public final class LiteClipViewModel: ObservableObject {
                 self.clips = result.clips
                 self.selectedClipID = result.clips.first?.id
                 self.lastGemmaBackend = result.gemmaBackend
-                if let vb = result.visionBackend {
-                    self.lastVisionBackend = vb
-                }
-                self.lastTotalElapsedSeconds = result.totalElapsedSeconds
                 self.isRunning = false
                 self.refreshModelCacheStatus()
             } catch {
@@ -237,9 +223,10 @@ public final class LiteClipViewModel: ObservableObject {
         singleExportMessage = "Rendering \(clip.title)..."
         errorMessage = nil
 
-        Task {
+        Task { [weak self] in
+            guard let self else { return }
             do {
-                let updated = try await pipeline.exportSingleClip(
+                let updated = try await self.pipeline.exportSingleClip(
                     videoURL: videoURL,
                     clip: clip,
                     outputDirectory: outDir,
@@ -286,7 +273,7 @@ public final class LiteClipViewModel: ObservableObject {
 
         Task {
             do {
-                if spec.preferredBackend == .ane && !spec.isDirectoryBundle && ModelRegistry.supportsAppleCoreAIANE {
+                if spec.preferredBackend == .ane && ModelRegistry.supportsAppleCoreAIANE {
                     _ = try await LiteRTDispatchManager.shared.ensureAppleCoreAIDispatchDirectory { msg in
                         Task { @MainActor in self.modelDownloadMessage = msg }
                     }

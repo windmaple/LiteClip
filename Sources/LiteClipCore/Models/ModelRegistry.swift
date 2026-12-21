@@ -18,14 +18,6 @@ public enum ModelCacheLocation: Equatable, Sendable {
         }
     }
 
-    public var isRemovableByLiteClip: Bool {
-        switch self {
-        case .liteClipOwned: return true
-        case .sharedExternal(_, _, let cacheBytes, _): return cacheBytes > 0
-        case .notDownloaded: return false
-        }
-    }
-
     public var fileURL: URL? {
         switch self {
         case .notDownloaded: return nil
@@ -48,10 +40,8 @@ public struct LiteClipModelSpec: Identifiable, Hashable, Sendable {
     public let role: LiteClipModelRole
     public let repoID: String
     public let fileName: String
-    public let isDirectoryBundle: Bool
     public let preferredBackend: HardwareBackend
     public let estimatedBytes: Int64
-    public let minimumMacOSMajor: Int
     public let notes: String
 
     public init(
@@ -60,10 +50,8 @@ public struct LiteClipModelSpec: Identifiable, Hashable, Sendable {
         role: LiteClipModelRole,
         repoID: String,
         fileName: String,
-        isDirectoryBundle: Bool = false,
         preferredBackend: HardwareBackend,
         estimatedBytes: Int64,
-        minimumMacOSMajor: Int,
         notes: String
     ) {
         self.id = id
@@ -71,10 +59,8 @@ public struct LiteClipModelSpec: Identifiable, Hashable, Sendable {
         self.role = role
         self.repoID = repoID
         self.fileName = fileName
-        self.isDirectoryBundle = isDirectoryBundle
         self.preferredBackend = preferredBackend
         self.estimatedBytes = estimatedBytes
-        self.minimumMacOSMajor = minimumMacOSMajor
         self.notes = notes
     }
 
@@ -96,7 +82,6 @@ public struct LiteClipModelSpec: Identifiable, Hashable, Sendable {
         fileName: "gemma-4-31B-it-gpu.litertlm",
         preferredBackend: .gpu,
         estimatedBytes: 20_129_961_588,
-        minimumMacOSMajor: 15,
         notes: "Gemma 4 31B dense model on Metal GPU with MTP speculative decoding & up to 256K context (32GB+ Mac)"
     )
 
@@ -108,10 +93,8 @@ public struct LiteClipModelSpec: Identifiable, Hashable, Sendable {
         role: .asr,
         repoID: "litert-community/Qwen3-ASR-0.6B",
         fileName: "qwen3_asr_0.6b_5s_i8.litertlm",
-        isDirectoryBundle: false,
         preferredBackend: .gpu,
         estimatedBytes: 959_627_232,
-        minimumMacOSMajor: 15,
         notes: "Official litert-community INT8 Qwen3-ASR 0.6B (.litertlm) on Metal GPU via LiteRT (~10-15x real-time, 52 languages/dialects)"
     )
 
@@ -125,7 +108,6 @@ public struct LiteClipModelSpec: Identifiable, Hashable, Sendable {
         fileName: "rfdetr_nano_ane_apple_silicon_320_q100.tflite",
         preferredBackend: .ane,
         estimatedBytes: 56_940_000,
-        minimumMacOSMajor: 27,
         notes: "100% single-partition ANE person detector for 9:16 active speaker reframing"
     )
 
@@ -137,7 +119,6 @@ public struct LiteClipModelSpec: Identifiable, Hashable, Sendable {
         fileName: "rfdetr_nano_gpu_320_q100_fp16.tflite",
         preferredBackend: .gpu,
         estimatedBytes: 58_200_000,
-        minimumMacOSMajor: 15,
         notes: "Metal GPU fallback person detector for 9:16 active speaker reframing"
     )
 
@@ -214,14 +195,10 @@ public final class ModelRegistry: @unchecked Sendable {
             ?? FileManager.default.temporaryDirectory
         self.exportsDirURL = moviesDir.appendingPathComponent("LiteClip", isDirectory: true)
 
-        let whisperSubModels = appSupport
-            .appendingPathComponent("WhisperSub", isDirectory: true)
-            .appendingPathComponent("models", isDirectory: true)
         let legacySmartClipModels = appSupport
             .appendingPathComponent("SmartClip", isDirectory: true)
             .appendingPathComponent("models", isDirectory: true)
         self.sharedReadOnlySources = [
-            ("WhisperSub", whisperSubModels),
             ("SmartClip", legacySmartClipModels)
         ]
 
@@ -244,49 +221,19 @@ public final class ModelRegistry: @unchecked Sendable {
         }
     }
 
-    public func preferredVisionSpec() -> LiteClipModelSpec {
-        Self.supportsAppleCoreAIANE ? .rfdetrNanoANE : .rfdetrNanoGPU
-    }
-
     public func preferredASRSpec() -> LiteClipModelSpec {
         .qwen3ASR06B
     }
 
     public func ownedModelFileURL(for spec: LiteClipModelSpec) -> URL {
-        let repoDir = modelsDirURL.appendingPathComponent(spec.repoID, isDirectory: true)
-        if spec.isDirectoryBundle {
-            return repoDir
-        }
-        return repoDir.appendingPathComponent(spec.fileName, isDirectory: false)
+        modelsDirURL
+            .appendingPathComponent(spec.repoID, isDirectory: true)
+            .appendingPathComponent(spec.fileName, isDirectory: false)
     }
 
     /// Inspects whether `spec` is cached in LiteClip's own storage, reused from a shared local cache, or not downloaded.
     public func cacheLocation(for spec: LiteClipModelSpec) -> ModelCacheLocation {
         let compiledCacheBytes = directorySizeBytes(cacheDirURL.appendingPathComponent(spec.id, isDirectory: true))
-
-        if spec.isDirectoryBundle {
-            let primaryDir = ownedModelFileURL(for: spec)
-            if isCompleteBundle(spec, at: primaryDir) {
-                return .liteClipOwned(
-                    url: primaryDir,
-                    modelBytes: directorySizeBytes(primaryDir),
-                    cacheBytes: compiledCacheBytes
-                )
-            }
-            for source in sharedReadOnlySources {
-                let candidateDir = source.modelsDir.appendingPathComponent(spec.repoID, isDirectory: true)
-                if isCompleteBundle(spec, at: candidateDir) {
-                    return .sharedExternal(
-                        url: candidateDir,
-                        modelBytes: directorySizeBytes(candidateDir),
-                        cacheBytes: compiledCacheBytes,
-                        sourceApp: source.appName
-                    )
-                }
-            }
-            return .notDownloaded
-        }
-
         let minValidSize: Int64 = max(1_000_000, spec.estimatedBytes / 2)
         let primary = ownedModelFileURL(for: spec)
         if let sz = validFileSize(primary, minBytes: minValidSize) {
@@ -304,13 +251,9 @@ public final class ModelRegistry: @unchecked Sendable {
         return .notDownloaded
     }
 
-    /// Returns an existing local URL (file or bundle folder) for `spec` if already cached locally.
+    /// Returns an existing local URL for `spec` if already cached locally.
     public func localModelURL(for spec: LiteClipModelSpec) -> URL? {
         cacheLocation(for: spec).fileURL
-    }
-
-    public func isDownloaded(_ spec: LiteClipModelSpec) -> Bool {
-        cacheLocation(for: spec).isAvailable
     }
 
     /// Removes a downloaded model owned by LiteClip along with its compiled LiteRT cache.
@@ -322,23 +265,17 @@ public final class ModelRegistry: @unchecked Sendable {
 
         let ownedPath = ownedModelFileURL(for: spec)
         if fm.fileExists(atPath: ownedPath.path) {
-            if spec.isDirectoryBundle {
-                freedBytes += directorySizeBytes(ownedPath)
-                try fm.removeItem(at: ownedPath)
-                pruneEmptyDirectories(startingAt: ownedPath.deletingLastPathComponent(), stoppingAt: modelsDirURL)
-            } else {
-                let repoFolder = ownedPath.deletingLastPathComponent()
-                freedBytes += fileSizeBytes(ownedPath)
-                try fm.removeItem(at: ownedPath)
-                // Clean up any LiteRT sidecar cache files next to the model (e.g. `*.xnnpack_cache`)
-                if let siblings = try? fm.contentsOfDirectory(at: repoFolder, includingPropertiesForKeys: nil) {
-                    for item in siblings where item.lastPathComponent.hasPrefix(spec.fileName) {
-                        freedBytes += fileSizeBytes(item)
-                        try? fm.removeItem(at: item)
-                    }
+            let repoFolder = ownedPath.deletingLastPathComponent()
+            freedBytes += fileSizeBytes(ownedPath)
+            try fm.removeItem(at: ownedPath)
+            // Clean up any LiteRT sidecar cache files next to the model (e.g. `*.xnnpack_cache`)
+            if let siblings = try? fm.contentsOfDirectory(at: repoFolder, includingPropertiesForKeys: nil) {
+                for item in siblings where item.lastPathComponent.hasPrefix(spec.fileName) {
+                    freedBytes += fileSizeBytes(item)
+                    try? fm.removeItem(at: item)
                 }
-                pruneEmptyDirectories(startingAt: repoFolder, stoppingAt: modelsDirURL)
             }
+            pruneEmptyDirectories(startingAt: repoFolder, stoppingAt: modelsDirURL)
         }
 
         freedBytes += clearCompiledCache(for: spec.id)
@@ -385,11 +322,6 @@ public final class ModelRegistry: @unchecked Sendable {
     /// Total bytes currently used on disk by LiteClip-owned model weights and compiled caches.
     public func totalOwnedStorageBytes() -> Int64 {
         directorySizeBytes(modelsDirURL) + directorySizeBytes(cacheDirURL)
-    }
-
-    private func isCompleteBundle(_ spec: LiteClipModelSpec, at dir: URL) -> Bool {
-        var isDir: ObjCBool = false
-        return FileManager.default.fileExists(atPath: dir.path, isDirectory: &isDir) && isDir.boolValue
     }
 
     private func validFileSize(_ url: URL, minBytes: Int64) -> Int64? {

@@ -70,7 +70,7 @@ struct LiteClipCLI {
             guard let spec = LiteClipModelSpec.spec(withID: dlID) else {
                 throw CLIError("Unknown model ID '\(dlID)'. Run `liteclip-cli models` to list valid IDs.")
             }
-            if spec.preferredBackend == .ane && !spec.isDirectoryBundle && aneOK {
+            if spec.preferredBackend == .ane && aneOK {
                 _ = try await LiteRTDispatchManager.shared.ensureAppleCoreAIDispatchDirectory { msg in
                     print("  [dispatch] \(msg)")
                 }

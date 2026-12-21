@@ -326,13 +326,6 @@ public final class RFDETRReframer: @unchecked Sendable {
         public let box: PersonDetection
     }
 
-    /// Runs RF-DETR Nano on a single frame and returns detected `person` bounding boxes sorted by confidence.
-    public func detectPeople(in image: CGImage, scoreThreshold: Float = 0.35) throws -> (detections: [PersonDetection], latencyMs: Double) {
-        let (all, latencyMs) = try detectObjects(in: image, scoreThreshold: scoreThreshold)
-        let people = all.filter { $0.category == 1 }.map { $0.box }
-        return (people, latencyMs)
-    }
-
     /// Runs RF-DETR Nano on a single frame and returns all COCO detections for debugging or tracking.
     public func detectObjects(in image: CGImage, scoreThreshold: Float = 0.30) throws -> (detections: [DetectedObject], latencyMs: Double) {
         lock.lock()

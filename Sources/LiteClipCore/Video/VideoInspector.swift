@@ -1,6 +1,5 @@
 import AVFoundation
 import CoreGraphics
-import CoreImage
 import Foundation
 
 public enum VideoInspectorError: LocalizedError {
@@ -210,45 +209,6 @@ public enum VideoInspector {
         return data.withUnsafeBytes { raw in
             Array(raw.bindMemory(to: Float.self).prefix(count))
         }
-    }
-
-    /// Writes 16 kHz mono 16-bit PCM WAV file for LiteRT-LM audio input.
-    public static func writeWAV16kMono(samples: ArraySlice<Float>, to url: URL) throws {
-        let numSamples = samples.count
-        let dataSize = UInt32(numSamples * 2)
-        let sampleRate: UInt32 = 16_000
-        let byteRate: UInt32 = sampleRate * 2
-        let blockAlign: UInt16 = 2
-        let bitsPerSample: UInt16 = 16
-        let chunkSize: UInt32 = 36 + dataSize
-
-        var data = Data(capacity: 44 + Int(dataSize))
-        func appendLE<T: FixedWidthInteger>(_ value: T) {
-            var v = value.littleEndian
-            withUnsafeBytes(of: &v) { data.append(contentsOf: $0) }
-        }
-
-        data.append(contentsOf: "RIFF".utf8)
-        appendLE(chunkSize)
-        data.append(contentsOf: "WAVE".utf8)
-        data.append(contentsOf: "fmt ".utf8)
-        appendLE(UInt32(16))
-        appendLE(UInt16(1)) // PCM
-        appendLE(UInt16(1)) // mono
-        appendLE(sampleRate)
-        appendLE(byteRate)
-        appendLE(blockAlign)
-        appendLE(bitsPerSample)
-        data.append(contentsOf: "data".utf8)
-        appendLE(dataSize)
-
-        for s in samples {
-            let clamped = max(-1.0, min(1.0, s))
-            let int16Val = Int16((clamped * 32767.0).rounded())
-            appendLE(int16Val)
-        }
-
-        try data.write(to: url, options: .atomic)
     }
 
     /// Samples video frames evenly between [start, end] at `fps` for AI auto-reframing.

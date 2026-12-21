@@ -342,8 +342,6 @@ internal final class Qwen3LiteRTASRRunner: @unchecked Sendable {
     // Scratch host buffers reused across windows
     private var audioEmbScratch: [Float]
     private var promptEmbScratch: [Float]
-    private var preMaskScratch: [Float]
-    private var prePosScratch: [Int32]
     private var decMaskScratch: [Float]
     private var logitsScratch: [Float]
 
@@ -432,7 +430,7 @@ internal final class Qwen3LiteRTASRRunner: @unchecked Sendable {
         // 4. Create LiteRT Environment with compiler cache directory
         var createdEnv: LiteRtEnvironment?
         try cacheDirPath.withCString { cacheCStr in
-            var opts = [
+            let opts = [
                 LiteRtEnvOption(
                     tag: kLiteRtEnvOptionTagCompilerCacheDir,
                     value: LiteRtAny(type: kLiteRtAnyTypeString, .init(str_value: cacheCStr))
@@ -627,8 +625,6 @@ internal final class Qwen3LiteRTASRRunner: @unchecked Sendable {
         self.kvBuffersB = kvB
         self.audioEmbScratch = [Float](repeating: 0, count: self.audioTokenCount * self.hiddenSize)
         self.promptEmbScratch = [Float](repeating: 0, count: self.prefillLen * self.hiddenSize)
-        self.prePosScratch = lPrePosScratch
-        self.preMaskScratch = preMask
         self.decMaskScratch = [Float](repeating: 0, count: self.maxSeqLen)
         self.logitsScratch = [Float](repeating: 0, count: self.vocabSize)
         self.prefixEmbeddings = cachedPrefix

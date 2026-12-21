@@ -133,9 +133,6 @@ LiteRtStatus LiteRtGetSignatureKey(LiteRtSignature signature,
                                    const char** signature_key);
 LiteRtStatus LiteRtGetNumSignatureInputs(LiteRtSignature signature,
                                          LiteRtParamIndex* num_inputs);
-LiteRtStatus LiteRtGetSignatureInputName(LiteRtSignature signature,
-                                         LiteRtParamIndex input_idx,
-                                         const char** input_name);
 LiteRtStatus LiteRtGetSignatureInputTensorByIndex(LiteRtSignature signature,
                                                   LiteRtParamIndex input_idx,
                                                   LiteRtTensor* tensor);

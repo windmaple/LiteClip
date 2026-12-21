@@ -169,7 +169,7 @@ public enum ShortVideoExporter {
         )
         let cropTrack = clip.cropTrack
         let ciContext = CIContext(options: [.useSoftwareRenderer: false, .cacheIntermediates: false])
-        let ciOrientationTransform = Self.coreImageOrientationTransform(for: preferredTransform, naturalSize: naturalSize)
+        let ciOrientationTransform = Self.coreImageOrientationTransform(for: preferredTransform)
 
         progress?(0.02, "Rendering \(outWidth)x\(outHeight) short with \(style.displayName) subtitles...")
 
@@ -362,7 +362,7 @@ public enum ShortVideoExporter {
     }
 
     /// Converts AVAssetTrack's UIKit/top-left preferredTransform to CoreImage bottom-left orientation.
-    private static func coreImageOrientationTransform(for t: CGAffineTransform, naturalSize: CGSize) -> CGAffineTransform {
+    private static func coreImageOrientationTransform(for t: CGAffineTransform) -> CGAffineTransform {
         // Common video rotations: 0, 90, 180, 270
         let angle = atan2(t.b, t.a)
         let degrees = Int((angle * 180.0 / .pi).rounded())

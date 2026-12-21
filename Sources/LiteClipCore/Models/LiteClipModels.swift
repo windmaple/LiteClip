@@ -190,7 +190,6 @@ public struct PersonDetection: Codable, Hashable, Sendable {
     }
 
     public var centerX: Double { (minX + maxX) * 0.5 }
-    public var centerY: Double { (minY + maxY) * 0.5 }
     public var width: Double { max(0, maxX - minX) }
     public var height: Double { max(0, maxY - minY) }
     public var area: Double { width * height }
@@ -294,15 +293,6 @@ public enum SubtitleStyle: String, CaseIterable, Identifiable, Codable, Sendable
         }
     }
 
-    public var subtitleDescription: String {
-        switch self {
-        case .viralPop: return "Bold uppercase + neon green active word pop"
-        case .karaokePill: return "Vibrant rounded highlight pill tracking each spoken word"
-        case .neonGlow: return "High-contrast cyan/yellow active word glow"
-        case .minimalClean: return "Clean bold captions with subtle gold active word tint"
-        }
-    }
-
     public var uppercase: Bool {
         switch self {
         case .viralPop, .neonGlow: return true
@@ -346,15 +336,6 @@ public enum AspectRatioPreset: String, CaseIterable, Identifiable, Codable, Send
             let w = Int(sourceSize.width) & ~1
             let h = Int(sourceSize.height) & ~1
             return CGSize(width: max(320, w), height: max(320, h))
-        }
-    }
-
-    public var aspectRatio: Double? {
-        switch self {
-        case .vertical9x16: return 9.0 / 16.0
-        case .portrait4x5: return 4.0 / 5.0
-        case .square1x1: return 1.0
-        case .original: return nil
         }
     }
 }
@@ -566,12 +547,8 @@ public struct VideoMetadata: Codable, Sendable {
         self.fileSizeBytes = fileSizeBytes
     }
 
-    public var size: CGSize { CGSize(width: width, height: height) }
     public var formattedDuration: String { SRTFormatter.formatShortTimestamp(duration) }
     public var formattedResolution: String { "\(width)x\(height)" }
-    public var formattedFileSize: String {
-        ByteCountFormatter.string(fromByteCount: fileSizeBytes, countStyle: .file)
-    }
 }
 
 // MARK: - SRT & Timestamp Formatting Utilities

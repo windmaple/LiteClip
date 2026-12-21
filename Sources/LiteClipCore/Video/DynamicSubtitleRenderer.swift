@@ -198,7 +198,6 @@ public final class DynamicSubtitleRenderer: @unchecked Sendable {
         ctx.setShouldSmoothFonts(true)
 
         let baseFontSize = max(32.0, min(renderSize.width * 0.068, renderSize.height * 0.044))
-        let baseFont = makeCaptionFont(size: baseFontSize)
         let spaceWidth = baseFontSize * 0.28
         let maxLineWidth = renderSize.width * 0.84
 
@@ -206,11 +205,9 @@ public final class DynamicSubtitleRenderer: @unchecked Sendable {
         struct MeasuredWord {
             let text: String
             let isActive: Bool
-            let isKeyword: Bool
             let font: NSFont
             let size: CGSize
             let line: CTLine
-            let activeColor: NSColor
         }
 
         var measured: [MeasuredWord] = []
@@ -237,11 +234,9 @@ public final class DynamicSubtitleRenderer: @unchecked Sendable {
             measured.append(MeasuredWord(
                 text: rawText,
                 isActive: isActive,
-                isKeyword: isKeyword,
                 font: font,
                 size: CGSize(width: lineW, height: ascent + descent),
-                line: ctLine,
-                activeColor: color
+                line: ctLine
             ))
         }
 
@@ -364,7 +359,6 @@ public final class DynamicSubtitleRenderer: @unchecked Sendable {
             }
         }
 
-        _ = baseFont // keep reference clear
         return ctx.makeImage()
     }
 

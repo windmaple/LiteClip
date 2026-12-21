@@ -56,16 +56,7 @@ public final class Gemma4ClipAnalyzer: @unchecked Sendable {
         }
         lock.unlock()
 
-        let useNPU = (spec.preferredBackend == .ane && ModelRegistry.supportsAppleCoreAIANE)
-        var dispatchDirPath: String? = nil
-        if useNPU {
-            let dir = try await LiteRTDispatchManager.shared.ensureAppleCoreAIDispatchDirectory { msg in
-                progress?(0.80, msg)
-            }
-            dispatchDirPath = dir.path
-        }
-
-        let targetBackend: HardwareBackend = useNPU ? .ane : .gpu
+        let targetBackend: HardwareBackend = .gpu
         progress?(0.85, "Loading \(spec.displayName) on \(targetBackend.badgeLabel)...")
 
         let cacheDir = ModelRegistry.shared.cacheDir(for: spec.id).path
@@ -82,22 +73,15 @@ public final class Gemma4ClipAnalyzer: @unchecked Sendable {
             var lastError: Error?
             for candidateTokens in tokenLadder {
                 var settings: OpaquePointer?
-                let backendStr = useNPU ? "npu" : "gpu"
                 try Self.check(
-                    litert_lm_engine_settings_create(modelURL.path, backendStr, nil, nil, &settings),
-                    "litert_lm_engine_settings_create(\(backendStr))"
+                    litert_lm_engine_settings_create(modelURL.path, "gpu", nil, nil, &settings),
+                    "litert_lm_engine_settings_create(gpu)"
                 )
                 guard let settings else {
                     throw Gemma4AnalyzerError.runtimeError("Failed to allocate LiteRT-LM settings.")
                 }
                 defer { litert_lm_engine_settings_delete(settings) }
 
-                if let dispatchDirPath {
-                    try Self.check(
-                        litert_lm_engine_settings_set_litert_dispatch_lib_dir(settings, dispatchDirPath),
-                        "litert_lm_engine_settings_set_litert_dispatch_lib_dir"
-                    )
-                }
                 try Self.check(
                     litert_lm_engine_settings_set_cache_dir(settings, cacheDir),
                     "litert_lm_engine_settings_set_cache_dir"
@@ -106,12 +90,10 @@ public final class Gemma4ClipAnalyzer: @unchecked Sendable {
                     litert_lm_engine_settings_set_max_num_tokens(settings, Int32(candidateTokens)),
                     "litert_lm_engine_settings_set_max_num_tokens"
                 )
-                // Use ringbuffers for local sliding-window attention layers (dramatically lowers KV-cache VRAM on Gemma 4 26B/31B)
-                if !useNPU {
-                    _ = litert_lm_engine_settings_set_use_ringbuffers_local_attention(settings, true)
-                }
+                // Use ringbuffers for local sliding-window attention layers (dramatically lowers KV-cache VRAM on Gemma 4 31B)
+                _ = litert_lm_engine_settings_set_use_ringbuffers_local_attention(settings, true)
 
-                // Enable MTP speculative decoding for supported models (Gemma 4 26B-A4B, Gemma 4 31B)
+                // Enable MTP speculative decoding for Gemma 4 31B
                 if enableMTP {
                     var specConfig: OpaquePointer?
                     if litert_lm_speculative_decoding_config_create(&specConfig) == kLiteRtLmStatusOk,
@@ -128,7 +110,7 @@ public final class Gemma4ClipAnalyzer: @unchecked Sendable {
                     return (engine, candidateTokens)
                 }
                 let detail = litert_lm_get_last_error_message().map { String(cString: $0) } ?? "status \(status.rawValue)"
-                let err = Gemma4AnalyzerError.runtimeError("litert_lm_engine_create(\(spec.id)-\(backendStr)) failed: \(detail)")
+                let err = Gemma4AnalyzerError.runtimeError("litert_lm_engine_create(\(spec.id)-gpu) failed: \(detail)")
                 lastError = err
                 // Automatically step down context length if GPU memory budget was exceeded
                 if detail.localizedCaseInsensitiveContains("resource_exhausted") || detail.localizedCaseInsensitiveContains("Not enough GPU memory") {
@@ -325,7 +307,7 @@ public final class Gemma4ClipAnalyzer: @unchecked Sendable {
             "litert_lm_conversation_config_set_system_message"
         )
 
-        // Disable thinking for fastest direct JSON output from Gemma 4 26B-A4B
+        // Disable thinking for fastest direct JSON output from Gemma 4 31B
         let extraContextJSON = try Self.serializeJSON(["enable_thinking": false, "reasoning_effort": "off"])
         _ = litert_lm_conversation_config_set_extra_context(convConfig, extraContextJSON)
 
@@ -721,7 +703,7 @@ public final class Gemma4ClipAnalyzer: @unchecked Sendable {
     ) -> ViralClipCandidate {
         let start = segments.first?.startTime ?? 0
         let targetEnd = min(videoDuration, start + maxSec)
-        let end = snapEnd(targetEnd, in: segments)
+        let end = snapEndToCompleteSentence(targetEnd, minEnd: 0, maxEnd: nil, in: segments)
         let firstLine = segments.first?.text ?? "Featured Highlight"
         let shortTitle = String(firstLine.prefix(52))
         return ViralClipCandidate(
@@ -761,10 +743,6 @@ public final class Gemma4ClipAnalyzer: @unchecked Sendable {
             }
         }
         return segments[nearestIdx].startTime
-    }
-
-    private static func snapEnd(_ t: TimeInterval, in segments: [TranscriptSegment]) -> TimeInterval {
-        snapEndToCompleteSentence(t, minEnd: 0, maxEnd: nil, in: segments)
     }
 
     private static func isTruePauseAfter(index: Int, in segments: [TranscriptSegment]) -> Bool {
