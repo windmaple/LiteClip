@@ -19,7 +19,7 @@ struct SettingsView: View {
                     Text("On-Device Models")
                         .font(.title3.bold())
                         .foregroundColor(.white)
-                    Text("100% local on Apple Silicon: Gemma 4 26B-A4B (Metal GPU), Qwen3-ASR 0.6B (ANE), and RF-DETR Nano (ANE).")
+                    Text("100% local on Apple Silicon: Gemma 4 26B-A4B / 31B (Metal GPU), Qwen3-ASR 0.6B (ANE), and RF-DETR Nano (ANE).")
                         .font(.caption)
                         .foregroundColor(.white.opacity(0.6))
                 }
@@ -28,7 +28,7 @@ struct SettingsView: View {
                     .keyboardShortcut(.cancelAction)
             }
 
-            // Active LLM & Hardware Status
+            // Active LLM Picker & Hardware Status
             HStack(spacing: 12) {
                 Label(
                     ModelRegistry.supportsAppleCoreAIANE
@@ -41,9 +41,12 @@ struct SettingsView: View {
 
                 Spacer()
 
-                Text("Clip LLM: \(vm.config.llmModel.displayName)")
-                    .font(.caption.weight(.semibold))
-                    .foregroundColor(.white.opacity(0.85))
+                Picker("Clip LLM", selection: $vm.config.llmModel) {
+                    ForEach(ClipLLMOption.allCases) { opt in
+                        Text(opt.displayName).tag(opt)
+                    }
+                }
+                .frame(width: 265)
             }
             .padding(10)
             .background(Color.white.opacity(0.05))
@@ -116,7 +119,7 @@ struct SettingsView: View {
             }
         }
         .padding(20)
-        .frame(width: 720, height: 470)
+        .frame(width: 720, height: 530)
         .background(Color(red: 0.08, green: 0.09, blue: 0.12))
         .preferredColorScheme(.dark)
         .onAppear { vm.refreshModelCacheStatus() }

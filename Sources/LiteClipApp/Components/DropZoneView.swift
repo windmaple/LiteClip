@@ -119,12 +119,12 @@ struct DropZoneView: View {
                             .font(.caption.weight(.semibold))
                             .foregroundColor(.white.opacity(0.65))
                         Picker("", selection: $vm.config.maxClips) {
-                            ForEach([1, 2, 3, 5], id: \.self) { n in
+                            ForEach([1, 2, 3, 4, 5], id: \.self) { n in
                                 Text("\(n)").tag(n)
                             }
                         }
                         .pickerStyle(.segmented)
-                        .frame(width: 120)
+                        .frame(width: 146)
                     }
 
                     HStack(spacing: 6) {

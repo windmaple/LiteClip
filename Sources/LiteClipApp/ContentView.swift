@@ -186,7 +186,7 @@ struct ContentView: View {
                         Text(vm.isRunning ? "Analyzing your video on-device..." : "No clips generated yet")
                             .font(.subheadline.weight(.semibold))
                             .foregroundColor(.white.opacity(0.65))
-                        Text("Qwen3-ASR 0.6B (ANE) -> Gemma 4 26B-A4B (Metal GPU) -> RF-DETR (ANE)")
+                        Text("Qwen3-ASR 0.6B (ANE) -> \(vm.config.llmModel.shortName) (Metal GPU) -> RF-DETR (ANE)")
                             .font(.caption)
                             .foregroundColor(.white.opacity(0.4))
                             .multilineTextAlignment(.center)
@@ -571,14 +571,10 @@ struct ContentView: View {
                                 Text(preset.displayName).tag(preset)
                             }
                         }
-                        HStack {
-                            Text("Clip LLM")
-                                .font(.system(size: 12))
-                                .foregroundColor(.white.opacity(0.75))
-                            Spacer()
-                            Text(vm.config.llmModel.displayName)
-                                .font(.system(size: 12, weight: .semibold))
-                                .foregroundColor(.white)
+                        Picker("Clip LLM", selection: $vm.config.llmModel) {
+                            ForEach(ClipLLMOption.allCases) { opt in
+                                Text(opt.displayName).tag(opt)
+                            }
                         }
                         Toggle("AI Active-Speaker Reframe", isOn: $vm.config.enableAutoReframe)
                     }

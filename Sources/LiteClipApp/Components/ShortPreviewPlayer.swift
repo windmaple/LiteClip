@@ -186,9 +186,7 @@ struct ShortPreviewPlayer: View {
     private func previewWordColor(isActive: Bool, isKeyword: Bool) -> Color {
         switch subtitleStyle {
         case .viralPop:
-            if isActive { return Color(red: 0.24, green: 0.96, blue: 0.49) }
-            if isKeyword { return Color(red: 1.0, green: 0.84, blue: 0.04) }
-            return .white
+            return isActive ? Color(red: 0.24, green: 0.96, blue: 0.49) : .white
         case .karaokePill:
             return isActive ? .white : (isKeyword ? Color(red: 1.0, green: 0.90, blue: 0.42) : .white.opacity(0.95))
         case .neonGlow:

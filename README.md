@@ -10,9 +10,10 @@ An on-device macOS app and debugging CLI for turning long videos into finished 9
 
 | Stage | Model | Hardware | Purpose |
 | :--- | :--- | :--- | :--- |
-| **ASR (Transcription)** | [`Ray00000/Qwen3-ASR-0.6B-CoreAI-ANE`](https://huggingface.co/Ray00000/Qwen3-ASR-0.6B-CoreAI-ANE) (`v1/qwen3-asr-0.6b`, ~773 MB) | **ANE** (macOS 27 Core AI) | Fast (~20x real-time) multilingual speech-to-text with VAD windowing & speech-energy-guided word timing alignment |
-| **LLM (Viral Clip Selection)** | [`litert-community/gemma-4-26B-A4B-it-litert-lm`](https://huggingface.co/litert-community/gemma-4-26B-A4B-it-litert-lm) (`gemma-4-26B-A4B-it-gpu.litertlm`, 16.7 GB) | **Metal GPU** (LiteRT-LM + MTP) | High-quality on-device viral clip selection, 0-100 virality scoring, hooks, and highlight keywords with up to 256K context |
-| **Vision (Auto-Reframe)** | [`litert-community/MediaPipe-ObjectDetector-RFDETR-Nano`](https://huggingface.co/litert-community/MediaPipe-ObjectDetector-RFDETR-Nano) (`rfdetr_nano_ane_apple_silicon_320_q100.tflite`) | **ANE** (Metal GPU fallback) | 100% single-partition ANE active speaker & subject tracking + shot-cut detection + smooth 9:16 crop trajectory (~15-30 ms/frame) |
+| **ASR (Transcription)** | [`Ray00000/Qwen3-ASR-0.6B-CoreAI-ANE`](https://huggingface.co/Ray00000/Qwen3-ASR-0.6B-CoreAI-ANE) (`v1/qwen3-asr-0.6b`, ~773 MB) | **ANE** (macOS 27 Core AI) | Fast (~16-20x real-time) multilingual speech-to-text with pause-driven VAD & word timing alignment |
+| **LLM (Default - MoE)** | [`litert-community/gemma-4-26B-A4B-it-litert-lm`](https://huggingface.co/litert-community/gemma-4-26B-A4B-it-litert-lm) (`gemma-4-26B-A4B-it-gpu.litertlm`, 16.7 GB) | **Metal GPU** (LiteRT-LM + MTP) | Fast Gemma 4 26B MoE (4B active) viral clip selection, 0-100 scoring, hooks, and keywords |
+| **LLM (Dense 31B)** | [`litert-community/gemma-4-31B-it-litert-lm`](https://huggingface.co/litert-community/gemma-4-31B-it-litert-lm) (`gemma-4-31B-it-gpu.litertlm`, 20.1 GB) | **Metal GPU** (LiteRT-LM + MTP) | Highest-quality Gemma 4 31B dense model with MTP speculative decoding & up to 256K context (32GB+ Macs) |
+| **Vision (Auto-Reframe)** | [`litert-community/MediaPipe-ObjectDetector-RFDETR-Nano`](https://huggingface.co/litert-community/MediaPipe-ObjectDetector-RFDETR-Nano) (`rfdetr_nano_ane_apple_silicon_320_q100.tflite`) | **ANE** | 100% single-partition ANE active speaker & subject tracking + exact-frame shot-cut detection (~15 ms/frame) |
 
 ## Features
 

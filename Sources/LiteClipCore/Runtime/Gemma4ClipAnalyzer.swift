@@ -165,7 +165,7 @@ public final class Gemma4ClipAnalyzer: @unchecked Sendable {
                 "\(config.llmModel.shortName) (\(backend.badgeLabel)) analyzing viral moments (section \(wIdx + 1)/\(totalWindows))..."
             )
 
-            let clipsWanted = max(1, min(config.maxClips, totalWindows == 1 ? config.maxClips : 2))
+            let clipsWanted = Self.clipsWantedPerWindow(maxClips: config.maxClips, totalWindows: totalWindows)
             let (systemPrompt, userPrompt) = Self.buildClipDiscoveryPrompt(
                 segments: segSlice,
                 videoDuration: transcript.duration,
@@ -417,6 +417,15 @@ public final class Gemma4ClipAnalyzer: @unchecked Sendable {
         userParts.append("JSON array of the top \(clipsWanted) viral clip(s):")
 
         return (system, userParts.joined(separator: "\n\n"))
+    }
+
+    /// Computes how many candidate clips to request from each transcript window so multi-window
+    /// long videos always produce enough candidates to satisfy `maxClips` after deduplication.
+    public static func clipsWantedPerWindow(maxClips: Int, totalWindows: Int) -> Int {
+        let clampedMax = max(1, maxClips)
+        guard totalWindows > 1 else { return clampedMax }
+        let fairShare = Int(ceil(Double(clampedMax) / Double(totalWindows)))
+        return max(2, min(clampedMax, fairShare + 1))
     }
 
     public static func partitionSegmentsIntoWindows(

@@ -393,9 +393,6 @@ public final class DynamicSubtitleRenderer: @unchecked Sendable {
             if isActive {
                 return NSColor(calibratedRed: 0.23, green: 0.98, blue: 0.42, alpha: 1.0) // Electric neon green
             }
-            if isKeyword {
-                return NSColor(calibratedRed: 1.0, green: 0.84, blue: 0.04, alpha: 1.0) // Punchy gold
-            }
             return .white
         case .karaokePill:
             if isActive {

@@ -296,7 +296,7 @@ public enum SubtitleStyle: String, CaseIterable, Identifiable, Codable, Sendable
 
     public var subtitleDescription: String {
         switch self {
-        case .viralPop: return "Bold uppercase + neon green active word pop + keyword accents"
+        case .viralPop: return "Bold uppercase + neon green active word pop"
         case .karaokePill: return "Vibrant rounded highlight pill tracking each spoken word"
         case .neonGlow: return "High-contrast cyan/yellow active word glow"
         case .minimalClean: return "Clean bold captions with subtle gold active word tint"
@@ -361,52 +361,57 @@ public enum AspectRatioPreset: String, CaseIterable, Identifiable, Codable, Send
 
 public enum ClipLLMOption: String, CaseIterable, Identifiable, Codable, Sendable {
     case gemma4_26B_A4B_GPU = "gemma4-26b-a4b-gpu"
+    case gemma4_31B_GPU = "gemma4-31b-gpu"
 
     public var id: String { rawValue }
 
     public var displayName: String {
         switch self {
         case .gemma4_26B_A4B_GPU: return "Gemma 4 26B-A4B (Metal GPU)"
+        case .gemma4_31B_GPU: return "Gemma 4 31B (Metal GPU)"
         }
     }
 
     public var shortName: String {
         switch self {
         case .gemma4_26B_A4B_GPU: return "Gemma 4 26B-A4B"
+        case .gemma4_31B_GPU: return "Gemma 4 31B"
         }
     }
 
     public var preferredBackend: HardwareBackend {
         switch self {
-        case .gemma4_26B_A4B_GPU: return .gpu
+        case .gemma4_26B_A4B_GPU, .gemma4_31B_GPU: return .gpu
         }
     }
 
     public var maxTokens: Int {
         switch self {
-        case .gemma4_26B_A4B_GPU: return 16384
+        case .gemma4_26B_A4B_GPU, .gemma4_31B_GPU: return 16384
         }
     }
 
     public var maxPromptChars: Int {
         switch self {
-        case .gemma4_26B_A4B_GPU: return 36_000
+        case .gemma4_26B_A4B_GPU, .gemma4_31B_GPU: return 36_000
         }
     }
 
     public var supportsSpeculativeDecoding: Bool {
         switch self {
-        case .gemma4_26B_A4B_GPU: return true
+        case .gemma4_26B_A4B_GPU, .gemma4_31B_GPU: return true
         }
     }
 
-    /// Parses canonical IDs as well as convenient CLI aliases (e.g. `gemma4`, `26b`, `27b`).
+    /// Parses canonical IDs as well as convenient CLI aliases (e.g. `gemma4`, `26b`, `31b`).
     public static func parseCLI(_ raw: String) -> ClipLLMOption? {
         let key = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         if let exact = ClipLLMOption(rawValue: key) { return exact }
         switch key {
         case "gemma4", "26b", "26b-a4b", "gemma4-26b", "gemma4-26b-a4b", "27b", "e27b", "gemma4-27b", "gemma4-e27b":
             return .gemma4_26B_A4B_GPU
+        case "31b", "gemma4-31b", "gemma4-31b-it":
+            return .gemma4_31B_GPU
         default:
             return nil
         }
@@ -528,7 +533,7 @@ public enum PipelineStage: String, Sendable {
     case preparingModels = "Preparing Models"
     case extractingAudio = "Extracting Audio"
     case transcribing = "Transcribing (Qwen3-ASR 0.6B ANE)"
-    case analyzingClips = "Finding Viral Clips (Gemma 4 26B-A4B)"
+    case analyzingClips = "Finding Viral Clips (Gemma 4)"
     case reframing = "Auto-Reframing Speakers (RF-DETR ANE)"
     case rendering = "Rendering Shorts & Dynamic Subtitles"
     case completed = "Completed"

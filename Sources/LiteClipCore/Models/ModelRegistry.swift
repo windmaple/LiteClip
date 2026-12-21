@@ -86,7 +86,7 @@ public struct LiteClipModelSpec: Identifiable, Hashable, Sendable {
         ByteCountFormatter.string(fromByteCount: estimatedBytes, countStyle: .file)
     }
 
-    // MARK: - LLM (Gemma 4 26B-A4B on Metal GPU)
+    // MARK: - LLMs (Gemma 4 on Metal GPU with MTP speculative decoding)
 
     public static let gemma4_26B_A4B_GPU = LiteClipModelSpec(
         id: "gemma4-26b-a4b-gpu",
@@ -98,6 +98,18 @@ public struct LiteClipModelSpec: Identifiable, Hashable, Sendable {
         estimatedBytes: 16_655_429_236,
         minimumMacOSMajor: 15,
         notes: "Gemma 4 26B MoE (4B active) on Metal GPU with MTP speculative decoding & up to 256K context"
+    )
+
+    public static let gemma4_31B_GPU = LiteClipModelSpec(
+        id: "gemma4-31b-gpu",
+        displayName: "Gemma 4 31B (Metal GPU)",
+        role: .llm,
+        repoID: "litert-community/gemma-4-31B-it-litert-lm",
+        fileName: "gemma-4-31B-it-gpu.litertlm",
+        preferredBackend: .gpu,
+        estimatedBytes: 20_129_961_588,
+        minimumMacOSMajor: 15,
+        notes: "Gemma 4 31B dense model on Metal GPU with MTP speculative decoding & up to 256K context (32GB+ Mac)"
     )
 
     // MARK: - ASR (Qwen3-ASR 0.6B on Apple Neural Engine via Core AI)
@@ -152,6 +164,7 @@ public struct LiteClipModelSpec: Identifiable, Hashable, Sendable {
 
     public static let allSpecs: [LiteClipModelSpec] = [
         .gemma4_26B_A4B_GPU,
+        .gemma4_31B_GPU,
         .qwen3ASR06BANE,
         .rfdetrNanoANE
     ]
@@ -241,6 +254,8 @@ public final class ModelRegistry: @unchecked Sendable {
         switch option {
         case .gemma4_26B_A4B_GPU:
             return .gemma4_26B_A4B_GPU
+        case .gemma4_31B_GPU:
+            return .gemma4_31B_GPU
         }
     }
 
