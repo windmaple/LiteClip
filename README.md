@@ -41,6 +41,8 @@ LiteClip runs a 4-stage sequential pipeline completely on-device (unloading each
 
 Requires Apple Silicon (`arm64`) with Swift 6 / Xcode toolchain (macOS 15+; macOS 27+ enables LiteRT ANE dispatch for RF-DETR Nano).
 
+**Hardware & memory:** Tested on an Apple M3 Pro Mac with 36 GB unified memory. The clip-selection LLM (`Gemma 4 31B` on Metal GPU at 16K context) can use up to ~20 GB of GPU memory (plus host overhead during long prefills), so a 32 GB+ Mac is recommended. LiteClip automatically unloads each stage's model before loading the next and steps down the LLM context length if GPU memory is tight.
+
 ```bash
 ./build_app.sh
 open LiteClip.app

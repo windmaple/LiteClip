@@ -173,6 +173,15 @@ public enum ShortVideoExporter {
 
         progress?(0.02, "Rendering \(outWidth)x\(outHeight) short with \(style.displayName) subtitles...")
 
+        // Each AVFoundation object below is exclusively driven by its own dedicated serial DispatchQueue.
+        nonisolated(unsafe) let uReader = reader
+        nonisolated(unsafe) let uWriter = writer
+        nonisolated(unsafe) let uVideoOutput = videoOutput
+        nonisolated(unsafe) let uVideoInput = videoInput
+        nonisolated(unsafe) let uPixelAdaptor = pixelAdaptor
+        nonisolated(unsafe) let uAudioOutput = audioOutput
+        nonisolated(unsafe) let uAudioInput = audioInput
+
         try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
             let videoQueue = DispatchQueue(label: "liteclip.export.video", qos: .userInitiated)
             let audioQueue = DispatchQueue(label: "liteclip.export.audio", qos: .userInitiated)
@@ -181,9 +190,9 @@ public enum ShortVideoExporter {
             var capturedError: Error?
 
             func recordError(_ err: Error) {
-                errLock.lock()
-                if capturedError == nil { capturedError = err }
-                errLock.unlock()
+                errLock.withLock {
+                    if capturedError == nil { capturedError = err }
+                }
             }
 
             // Video pump (uses shared timeRange.start origin so video, audio, and cropTrack stay frame-locked)
@@ -191,16 +200,16 @@ public enum ShortVideoExporter {
             var lastProgressReport = CFAbsoluteTimeGetCurrent()
             let sharedOrigin = timeRange.start
 
-            videoInput.requestMediaDataWhenReady(on: videoQueue) {
-                while videoInput.isReadyForMoreMediaData {
+            uVideoInput.requestMediaDataWhenReady(on: videoQueue) {
+                while uVideoInput.isReadyForMoreMediaData {
                     if Task.isCancelled {
-                        reader.cancelReading()
-                        videoInput.markAsFinished()
+                        uReader.cancelReading()
+                        uVideoInput.markAsFinished()
                         group.leave()
                         return
                     }
-                    guard let sample = videoOutput.copyNextSampleBuffer() else {
-                        videoInput.markAsFinished()
+                    guard let sample = uVideoOutput.copyNextSampleBuffer() else {
+                        uVideoInput.markAsFinished()
                         group.leave()
                         return
                     }
@@ -236,7 +245,7 @@ public enum ShortVideoExporter {
                             finalImage = framed
                         }
 
-                        guard let pool = pixelAdaptor.pixelBufferPool else { return }
+                        guard let pool = uPixelAdaptor.pixelBufferPool else { return }
                         var dstPixelBuffer: CVPixelBuffer?
                         let status = CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, pool, &dstPixelBuffer)
                         guard status == kCVReturnSuccess, let dstBuffer = dstPixelBuffer else { return }
@@ -249,8 +258,8 @@ public enum ShortVideoExporter {
                         )
 
                         let clampedPTS = CMTimeCompare(relCM, .zero) < 0 ? .zero : relCM
-                        if !pixelAdaptor.append(dstBuffer, withPresentationTime: clampedPTS) {
-                            if let wErr = writer.error {
+                        if !uPixelAdaptor.append(dstBuffer, withPresentationTime: clampedPTS) {
+                            if let wErr = uWriter.error {
                                 recordError(wErr)
                             }
                         }
@@ -266,9 +275,13 @@ public enum ShortVideoExporter {
             }
 
             // Audio pump (uses same sharedOrigin as video + gentle 25ms fade-in / 60ms fade-out)
-            if let aOut = audioOutput, let aIn = audioInput {
+            if uAudioOutput != nil, uAudioInput != nil {
                 group.enter()
-                aIn.requestMediaDataWhenReady(on: audioQueue) {
+                uAudioInput?.requestMediaDataWhenReady(on: audioQueue) {
+                    guard let aOut = uAudioOutput, let aIn = uAudioInput else {
+                        group.leave()
+                        return
+                    }
                     while aIn.isReadyForMoreMediaData {
                         if Task.isCancelled {
                             aIn.markAsFinished()
@@ -297,26 +310,24 @@ public enum ShortVideoExporter {
             }
 
             group.notify(queue: DispatchQueue.global(qos: .userInitiated)) {
-                errLock.lock()
-                let err = capturedError
-                errLock.unlock()
+                let err = errLock.withLock { capturedError }
 
                 if let err {
-                    writer.cancelWriting()
+                    uWriter.cancelWriting()
                     cont.resume(throwing: err)
                     return
                 }
-                if reader.status == .failed {
-                    writer.cancelWriting()
-                    cont.resume(throwing: reader.error ?? ShortVideoExporterError.exportFailed("Reader failed."))
+                if uReader.status == .failed {
+                    uWriter.cancelWriting()
+                    cont.resume(throwing: uReader.error ?? ShortVideoExporterError.exportFailed("Reader failed."))
                     return
                 }
-                writer.finishWriting {
-                    if writer.status == .completed {
+                uWriter.finishWriting {
+                    if uWriter.status == .completed {
                         progress?(1.0, "Exported \(outputVideoURL.lastPathComponent)")
                         cont.resume(returning: ())
                     } else {
-                        cont.resume(throwing: writer.error ?? ShortVideoExporterError.exportFailed("Writer finished with status \(writer.status.rawValue)."))
+                        cont.resume(throwing: uWriter.error ?? ShortVideoExporterError.exportFailed("Writer finished with status \(uWriter.status.rawValue)."))
                     }
                 }
             }

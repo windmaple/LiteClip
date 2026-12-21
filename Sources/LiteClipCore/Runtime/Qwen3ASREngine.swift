@@ -24,10 +24,10 @@ public final class Qwen3ASREngine: @unchecked Sendable {
     }
 
     public func unload() {
-        lock.lock()
-        runner = nil
-        loadedModelPath = nil
-        lock.unlock()
+        lock.withLock {
+            runner = nil
+            loadedModelPath = nil
+        }
     }
 
     public func ensureLoaded(
@@ -38,13 +38,11 @@ public final class Qwen3ASREngine: @unchecked Sendable {
             progress?(frac * 0.75, msg)
         })
 
-        lock.lock()
-        if let existing = runner, loadedModelPath == modelFileURL.path {
-            let backend = existing.activeBackend
-            lock.unlock()
-            return (spec, backend)
+        if let cachedBackend = lock.withLock({
+            loadedModelPath == modelFileURL.path ? runner?.activeBackend : nil
+        }) {
+            return (spec, cachedBackend)
         }
-        lock.unlock()
 
         progress?(0.82, "Loading Qwen3-ASR 0.6B via LiteRT (Metal GPU)...")
         let cacheDir = ModelRegistry.shared.cacheDir(for: spec.id).path
@@ -52,10 +50,10 @@ public final class Qwen3ASREngine: @unchecked Sendable {
             try Qwen3LiteRTASRRunner(modelURL: modelFileURL, cacheDirPath: cacheDir)
         }.value
 
-        lock.lock()
-        runner = created
-        loadedModelPath = modelFileURL.path
-        lock.unlock()
+        lock.withLock {
+            runner = created
+            loadedModelPath = modelFileURL.path
+        }
 
         progress?(1.0, "Qwen3-ASR 0.6B ready on \(created.activeBackend.badgeLabel)")
         return (spec, created.activeBackend)
@@ -71,10 +69,7 @@ public final class Qwen3ASREngine: @unchecked Sendable {
             progress?(frac * 0.15, msg)
         })
 
-        lock.lock()
-        let engine = runner
-        lock.unlock()
-        guard let engine else {
+        guard let engine = lock.withLock({ runner }) else {
             throw Qwen3ASRError.runtimeError("Qwen3-ASR 0.6B LiteRT engine is not loaded.")
         }
 

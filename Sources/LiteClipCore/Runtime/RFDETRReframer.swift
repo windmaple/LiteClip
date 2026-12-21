@@ -71,14 +71,12 @@ public final class RFDETRReframer: @unchecked Sendable {
     public func ensureLoaded(
         progress: (@Sendable (Double, String) -> Void)? = nil
     ) async throws -> (spec: LiteClipModelSpec, backend: HardwareBackend, fullyAccelerated: Bool) {
-        lock.lock()
-        if compiledModel != nil, let spec = activeSpec {
-            let b = activeBackend
-            let acc = isFullyAccelerated
-            lock.unlock()
-            return (spec, b, acc)
+        if let cached = lock.withLock({ () -> (LiteClipModelSpec, HardwareBackend, Bool)? in
+            guard compiledModel != nil, let spec = activeSpec else { return nil }
+            return (spec, activeBackend, isFullyAccelerated)
+        }) {
+            return cached
         }
-        lock.unlock()
 
         if ModelRegistry.supportsAppleCoreAIANE {
             do {

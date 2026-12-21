@@ -13,6 +13,10 @@ public enum Gemma4AnalyzerError: LocalizedError {
     }
 }
 
+private struct SendableOpaquePointer: @unchecked Sendable {
+    let value: OpaquePointer
+}
+
 /// On-device viral clip discovery, virality scoring, hook generation, and keyword extraction
 /// powered by `litert-community/gemma-4-31B-it-litert-lm` on Metal GPU with MTP speculative decoding.
 public final class Gemma4ClipAnalyzer: @unchecked Sendable {
@@ -29,11 +33,12 @@ public final class Gemma4ClipAnalyzer: @unchecked Sendable {
     }
 
     public func unload() {
-        lock.lock()
-        let handle = engineHandle
-        engineHandle = nil
-        loadedModelID = nil
-        lock.unlock()
+        let handle = lock.withLock { () -> OpaquePointer? in
+            let h = engineHandle
+            engineHandle = nil
+            loadedModelID = nil
+            return h
+        }
         if let handle {
             litert_lm_engine_delete(handle)
         }
@@ -48,13 +53,9 @@ public final class Gemma4ClipAnalyzer: @unchecked Sendable {
             progress?(frac * 0.75, msg)
         })
 
-        lock.lock()
-        if engineHandle != nil && loadedModelID == spec.id {
-            let backend = activeBackend
-            lock.unlock()
-            return (spec, backend)
+        if let cachedBackend = lock.withLock({ engineHandle != nil && loadedModelID == spec.id ? activeBackend : nil }) {
+            return (spec, cachedBackend)
         }
-        lock.unlock()
 
         let targetBackend: HardwareBackend = .gpu
         progress?(0.85, "Loading \(spec.displayName) on \(targetBackend.badgeLabel)...")
@@ -69,7 +70,7 @@ public final class Gemma4ClipAnalyzer: @unchecked Sendable {
             return unique
         }()
 
-        let (handle, actualMaxTokens): (OpaquePointer, Int) = try await Task.detached(priority: .userInitiated) {
+        let (boxedHandle, actualMaxTokens): (SendableOpaquePointer, Int) = try await Task.detached(priority: .userInitiated) {
             var lastError: Error?
             for candidateTokens in tokenLadder {
                 var settings: OpaquePointer?
@@ -107,7 +108,7 @@ public final class Gemma4ClipAnalyzer: @unchecked Sendable {
                 var engine: OpaquePointer?
                 let status = litert_lm_engine_create(settings, &engine)
                 if status == kLiteRtLmStatusOk, let engine {
-                    return (engine, candidateTokens)
+                    return (SendableOpaquePointer(value: engine), candidateTokens)
                 }
                 let detail = litert_lm_get_last_error_message().map { String(cString: $0) } ?? "status \(status.rawValue)"
                 let err = Gemma4AnalyzerError.runtimeError("litert_lm_engine_create(\(spec.id)-gpu) failed: \(detail)")
@@ -121,13 +122,14 @@ public final class Gemma4ClipAnalyzer: @unchecked Sendable {
             throw lastError ?? Gemma4AnalyzerError.runtimeError("LiteRT-LM engine failed to initialize for \(spec.displayName).")
         }.value
 
-        lock.lock()
-        let old = engineHandle
-        engineHandle = handle
-        loadedModelID = spec.id
-        loadedMaxTokens = actualMaxTokens
-        activeBackend = targetBackend
-        lock.unlock()
+        let old = lock.withLock { () -> OpaquePointer? in
+            let prev = engineHandle
+            engineHandle = boxedHandle.value
+            loadedModelID = spec.id
+            loadedMaxTokens = actualMaxTokens
+            activeBackend = targetBackend
+            return prev
+        }
         if let old {
             litert_lm_engine_delete(old)
         }
@@ -155,9 +157,7 @@ public final class Gemma4ClipAnalyzer: @unchecked Sendable {
 
         // Scale transcript window size to the actual allocated KV context so we never overflow context
         // when GPU memory budget stepped down maxTokens (e.g. 16384 -> 8192).
-        lock.lock()
-        let effectiveTokens = loadedMaxTokens
-        lock.unlock()
+        let effectiveTokens = lock.withLock { loadedMaxTokens }
         let budgetRatio = Double(max(4096, effectiveTokens - 2048)) / Double(max(4096, config.llmModel.maxTokens - 2048))
         let maxPromptChars = max(7_500, Int(Double(config.llmModel.maxPromptChars) * min(1.0, budgetRatio)))
         let windows = Self.partitionSegmentsIntoWindows(transcript.segments, maxChars: maxPromptChars)
