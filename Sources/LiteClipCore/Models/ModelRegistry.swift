@@ -100,19 +100,19 @@ public struct LiteClipModelSpec: Identifiable, Hashable, Sendable {
         notes: "Gemma 4 31B dense model on Metal GPU with MTP speculative decoding & up to 256K context (32GB+ Mac)"
     )
 
-    // MARK: - ASR (Qwen3-ASR 0.6B on Apple Neural Engine via Core AI)
+    // MARK: - ASR (Qwen3-ASR 0.6B via LiteRT on Metal GPU)
 
-    public static let qwen3ASR06BANE = LiteClipModelSpec(
-        id: "qwen3-asr-0.6b-ane",
-        displayName: "Qwen3-ASR 0.6B (ANE)",
+    public static let qwen3ASR06B = LiteClipModelSpec(
+        id: "qwen3-asr-0.6b",
+        displayName: "Qwen3-ASR 0.6B (Metal GPU)",
         role: .asr,
-        repoID: Qwen3CoreAIModelLayout.repoID,
-        fileName: "v1/qwen3-asr-0.6b",
-        isDirectoryBundle: true,
-        preferredBackend: .ane,
-        estimatedBytes: Qwen3CoreAIModelLayout.totalEstimatedBytes,
-        minimumMacOSMajor: 27,
-        notes: "Apple Neural Engine via macOS 27 Core AI (~20x real-time multilingual speech-to-text)"
+        repoID: "litert-community/Qwen3-ASR-0.6B",
+        fileName: "qwen3_asr_0.6b_5s_i8.litertlm",
+        isDirectoryBundle: false,
+        preferredBackend: .gpu,
+        estimatedBytes: 959_627_232,
+        minimumMacOSMajor: 15,
+        notes: "Official litert-community INT8 Qwen3-ASR 0.6B (.litertlm) on Metal GPU via LiteRT (~10-15x real-time, 52 languages/dialects)"
     )
 
     // MARK: - Vision (RF-DETR Nano 320 on ANE with Metal GPU fallback)
@@ -145,14 +145,14 @@ public struct LiteClipModelSpec: Identifiable, Hashable, Sendable {
         let supportsANE = ModelRegistry.supportsAppleCoreAIANE
         return [
             .gemma4_31B_GPU,
-            .qwen3ASR06BANE,
+            .qwen3ASR06B,
             supportsANE ? .rfdetrNanoANE : .rfdetrNanoGPU
         ]
     }
 
     public static let allSpecs: [LiteClipModelSpec] = [
         .gemma4_31B_GPU,
-        .qwen3ASR06BANE,
+        .qwen3ASR06B,
         .rfdetrNanoANE
     ]
 
@@ -161,8 +161,8 @@ public struct LiteClipModelSpec: Identifiable, Hashable, Sendable {
         if let direct = allSpecs.first(where: { $0.id.lowercased() == key }) {
             return direct
         }
-        if key == "qwen3-asr" || key == "asr" || key == "qwen3-asr-0.6b" {
-            return .qwen3ASR06BANE
+        if key == "qwen3-asr" || key == "asr" || key == "qwen3-asr-0.6b-gpu" {
+            return .qwen3ASR06B
         }
         if let llm = ClipLLMOption.parseCLI(key) {
             return allSpecs.first(where: { $0.id == llm.rawValue })
@@ -249,7 +249,7 @@ public final class ModelRegistry: @unchecked Sendable {
     }
 
     public func preferredASRSpec() -> LiteClipModelSpec {
-        .qwen3ASR06BANE
+        .qwen3ASR06B
     }
 
     public func ownedModelFileURL(for spec: LiteClipModelSpec) -> URL {
@@ -388,9 +388,6 @@ public final class ModelRegistry: @unchecked Sendable {
     }
 
     private func isCompleteBundle(_ spec: LiteClipModelSpec, at dir: URL) -> Bool {
-        if spec.id == LiteClipModelSpec.qwen3ASR06BANE.id {
-            return Qwen3CoreAIModelLayout.isComplete(in: dir)
-        }
         var isDir: ObjCBool = false
         return FileManager.default.fileExists(atPath: dir.path, isDirectory: &isDir) && isDir.boolValue
     }
@@ -457,10 +454,6 @@ public final class ModelRegistry: @unchecked Sendable {
             return existing
         }
 
-        if spec.isDirectoryBundle && spec.id == LiteClipModelSpec.qwen3ASR06BANE.id {
-            return try await downloadQwen3CoreAIBundle(spec: spec, progress: progress)
-        }
-
         let destFolder = modelsDirURL.appendingPathComponent(spec.repoID, isDirectory: true)
         try FileManager.default.createDirectory(at: destFolder, withIntermediateDirectories: true)
         let destinationURL = destFolder.appendingPathComponent(spec.fileName, isDirectory: false)
@@ -475,58 +468,6 @@ public final class ModelRegistry: @unchecked Sendable {
         )
         progress?(1.0, "Downloaded \(spec.displayName)")
         return destinationURL
-    }
-
-    private func downloadQwen3CoreAIBundle(
-        spec: LiteClipModelSpec,
-        progress: (@Sendable (Double, String) -> Void)?
-    ) async throws -> URL {
-        let fm = FileManager.default
-        let destFolder = ownedModelFileURL(for: spec)
-        try fm.createDirectory(at: destFolder, withIntermediateDirectories: true)
-
-        let totalExpected = Double(max(1, Qwen3CoreAIModelLayout.totalEstimatedBytes))
-        var completedBytes: Int64 = 0
-
-        progress?(0.0, "Downloading \(spec.displayName) (\(spec.formattedSize))...")
-
-        for item in Qwen3CoreAIModelLayout.manifestFiles {
-            try Task.checkCancellation()
-            let destURL = destFolder.appendingPathComponent(item.relativePath)
-            if let attrs = try? fm.attributesOfItem(atPath: destURL.path),
-               let size = attrs[.size] as? NSNumber,
-               size.int64Value >= max(1, item.estimatedBytes - 64) {
-                completedBytes += item.estimatedBytes
-                let frac = min(0.99, Double(completedBytes) / totalExpected)
-                progress?(frac, "Downloading \(spec.displayName)...")
-                continue
-            }
-
-            try fm.createDirectory(at: destURL.deletingLastPathComponent(), withIntermediateDirectories: true)
-            guard let remoteURL = URL(string: "\(Qwen3CoreAIModelLayout.baseHFPath)/\(item.relativePath)") else {
-                throw ModelRegistryError.downloadFailed("Invalid download URL for \(item.relativePath)")
-            }
-
-            let baseDone = completedBytes
-            let fileEst = item.estimatedBytes
-            try await downloadSingleFile(
-                from: remoteURL,
-                to: destURL,
-                expectedBytes: fileEst,
-                displayName: spec.displayName,
-                progress: { fileFrac, _ in
-                    let done = Double(baseDone) + fileFrac * Double(fileEst)
-                    let overall = max(0.0, min(0.99, done / totalExpected))
-                    let doneMB = done / (1024.0 * 1024.0)
-                    let totalMB = totalExpected / (1024.0 * 1024.0)
-                    progress?(overall, String(format: "Downloading %@ (%.0f / %.0f MB)", spec.displayName, doneMB, totalMB))
-                }
-            )
-            completedBytes += item.estimatedBytes
-        }
-
-        progress?(1.0, "Downloaded \(spec.displayName)")
-        return destFolder
     }
 
     private func downloadSingleFile(

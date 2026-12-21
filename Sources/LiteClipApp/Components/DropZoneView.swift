@@ -42,7 +42,7 @@ struct DropZoneView: View {
                     icon: "waveform",
                     title: "Qwen3-ASR 0.6B",
                     subtitle: "Speech-to-Text",
-                    backend: "ANE",
+                    backend: "Metal GPU",
                     accent: Color(red: 0.24, green: 0.96, blue: 0.49)
                 )
                 hardwarePill(

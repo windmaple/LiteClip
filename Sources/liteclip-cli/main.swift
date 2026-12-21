@@ -426,19 +426,19 @@ struct LiteClipCLI {
 
     private static func printUsage() {
         print("""
-        LiteClip CLI - On-device AI short video generator powered by LiteRT & Core AI (ANE + Metal GPU)
+        LiteClip CLI - On-device AI short video generator powered by LiteRT (Metal GPU + ANE)
 
         Usage:
-          liteclip-cli run <video> [options]          Full pipeline: Qwen3-ASR 0.6B (ANE) -> Gemma 4 31B (GPU) -> RF-DETR (ANE) -> render
+          liteclip-cli run <video> [options]          Full pipeline: Qwen3-ASR 0.6B (GPU) -> Gemma 4 31B (GPU) -> RF-DETR (ANE) -> render
           liteclip-cli models [options]               List, download, or remove on-device models
-          liteclip-cli transcribe <video> [options]   Debug Stage 1: Qwen3-ASR 0.6B (ANE via Core AI)
+          liteclip-cli transcribe <video> [options]   Debug Stage 1: Qwen3-ASR 0.6B (LiteRT Metal GPU)
           liteclip-cli analyze <transcript.json>      Debug Stage 2: Gemma 4 31B (Metal GPU) viral clip finder
           liteclip-cli track <video> [options]        Debug Stage 3: RF-DETR Nano 320 (ANE) active speaker reframing
           liteclip-cli render <video> [options]       Debug Stage 4: 9:16 crop + dynamic subtitle burn-in
 
         Model management (`liteclip-cli models`):
-          --download-all         Download the default 3-model stack (Gemma 4 31B, Qwen3-ASR 0.6B ANE, RF-DETR Nano ANE)
-          --download <model_id>  Download a specific model (gemma4-31b-gpu, qwen3-asr-0.6b-ane, rfdetr-nano-ane)
+          --download-all         Download the default 3-model stack (Gemma 4 31B, Qwen3-ASR 0.6B, RF-DETR Nano ANE)
+          --download <model_id>  Download a specific model (gemma4-31b-gpu, qwen3-asr-0.6b, rfdetr-nano-ane)
           --remove <model_id>    Remove a LiteClip-downloaded model and its compiled cache
           --remove-all           Remove all LiteClip-owned downloaded models and caches
 

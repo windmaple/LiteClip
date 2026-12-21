@@ -119,12 +119,18 @@ void LiteRtDestroyEnvironment(LiteRtEnvironment environment);
 LiteRtStatus LiteRtCreateModelFromFile(LiteRtEnvironment environment,
                                        const char* filename,
                                        LiteRtModel* model);
+LiteRtStatus LiteRtCreateModelFromBuffer(LiteRtEnvironment environment,
+                                         const void* buf_addr,
+                                         size_t buf_size,
+                                         LiteRtModel* model);
 void LiteRtDestroyModel(LiteRtModel model);
 LiteRtStatus LiteRtGetNumModelSignatures(LiteRtModel model,
                                          LiteRtParamIndex* num_signatures);
 LiteRtStatus LiteRtGetModelSignature(LiteRtModel model,
                                      LiteRtParamIndex signature_index,
                                      LiteRtSignature* signature);
+LiteRtStatus LiteRtGetSignatureKey(LiteRtSignature signature,
+                                   const char** signature_key);
 LiteRtStatus LiteRtGetNumSignatureInputs(LiteRtSignature signature,
                                          LiteRtParamIndex* num_inputs);
 LiteRtStatus LiteRtGetSignatureInputName(LiteRtSignature signature,

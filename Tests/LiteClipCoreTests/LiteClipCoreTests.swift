@@ -215,9 +215,41 @@ final class LiteClipCoreTests: XCTestCase {
         XCTAssertEqual(LiteClipModelSpec.spec(withID: "gemma4-31b-gpu")?.repoID, "litert-community/gemma-4-31B-it-litert-lm")
         XCTAssertEqual(LiteClipModelSpec.spec(withID: "gemma4-31b-gpu")?.fileName, "gemma-4-31B-it-gpu.litertlm")
         XCTAssertNil(LiteClipModelSpec.spec(withID: "gemma4-26b-a4b-gpu"))
-        XCTAssertEqual(LiteClipModelSpec.spec(withID: "qwen3-asr-0.6b-ane")?.repoID, "Ray00000/Qwen3-ASR-0.6B-CoreAI-ANE")
-        XCTAssertEqual(LiteClipModelSpec.spec(withID: "qwen3-asr-0.6b-ane")?.preferredBackend, .ane)
-        XCTAssertTrue(LiteClipModelSpec.qwen3ASR06BANE.isDirectoryBundle)
+        XCTAssertEqual(LiteClipModelSpec.spec(withID: "qwen3-asr-0.6b")?.repoID, "litert-community/Qwen3-ASR-0.6B")
+        XCTAssertEqual(LiteClipModelSpec.spec(withID: "qwen3-asr-0.6b")?.fileName, "qwen3_asr_0.6b_5s_i8.litertlm")
+        XCTAssertEqual(LiteClipModelSpec.spec(withID: "qwen3-asr-0.6b")?.preferredBackend, .gpu)
+        XCTAssertFalse(LiteClipModelSpec.qwen3ASR06B.isDirectoryBundle)
+
+        // Verify 5-second overlapping ASR window seam merging (including chopped edge words & CJK)
+        let mergedChopped = Qwen3ASREngine.mergeOverlappingTranscripts(
+            "Hey everyone, welcome back to the studio. Today we are talking about something why.",
+            "Talking about something wild that happened yesterday."
+        )
+        XCTAssertEqual(
+            mergedChopped,
+            "Hey everyone, welcome back to the studio. Today we are talking about something wild that happened yesterday."
+        )
+        let mergedExact = Qwen3ASREngine.mergeOverlappingTranscripts(
+            "Artificial intelligence is moving fast right now",
+            "fast right now and changing software engineering."
+        )
+        XCTAssertEqual(
+            mergedExact,
+            "Artificial intelligence is moving fast right now and changing software engineering."
+        )
+        let mergedDash = Qwen3ASREngine.mergeOverlappingTranscripts(
+            "without paying a single cent in API fees that is.",
+            "And API fees—that is the future of local creative tools."
+        )
+        XCTAssertEqual(
+            mergedDash,
+            "without paying a single cent in API fees - that is the future of local creative tools."
+        )
+        let mergedCJK = Qwen3ASREngine.mergeOverlappingTranscripts(
+            "今天我们来聊聊人工智能的发展趋",
+            "人工智能的发展趋势和未来"
+        )
+        XCTAssertEqual(mergedCJK, "今天我们来聊聊人工智能的发展趋势和未来")
 
         // Verify multi-window clip requests always produce enough candidates for maxClips (e.g. 5 across 2 windows)
         XCTAssertEqual(Gemma4ClipAnalyzer.clipsWantedPerWindow(maxClips: 5, totalWindows: 1), 5)

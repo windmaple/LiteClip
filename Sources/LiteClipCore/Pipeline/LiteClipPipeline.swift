@@ -26,9 +26,9 @@ public struct PipelineResult: Codable, Sendable {
 }
 
 /// Orchestrates the complete on-device LiteClip pipeline:
-/// 1. Qwen3-ASR 0.6B (ANE via Apple Core AI) -> timed transcript + word alignment
+/// 1. Qwen3-ASR 0.6B (Metal GPU via LiteRT) -> timed transcript + word alignment
 /// 2. Gemma 4 31B (Metal GPU via LiteRT-LM) -> viral clip discovery, scoring, hooks & highlight keywords
-/// 3. RF-DETR Nano 320 (ANE via LiteRT C API Core AI) -> 9:16 active-speaker reframing trajectory
+/// 3. RF-DETR Nano 320 (ANE via LiteRT C API) -> 9:16 active-speaker reframing trajectory
 /// 4. Hardware VideoToolbox + CoreImage -> finished 9:16 short videos with dynamic word-by-word subtitles
 public final class LiteClipPipeline: @unchecked Sendable {
     public let asrEngine = Qwen3ASREngine()
@@ -56,13 +56,13 @@ public final class LiteClipPipeline: @unchecked Sendable {
         let metadata = try await VideoInspector.inspect(url: videoURL)
         let playableURL = try await VideoInspector.ensurePlayableURL(for: videoURL)
 
-        // Stage 1: On-device ASR (Qwen3-ASR 0.6B on ANE via Apple Core AI)
+        // Stage 1: On-device ASR (Qwen3-ASR 0.6B via LiteRT on Metal GPU)
         let transcript = try await asrEngine.transcribeVideo(at: playableURL) { frac, msg in
             onProgress?(PipelineProgress(
                 stage: .transcribing,
                 fraction: 0.05 + frac * 0.35,
                 message: msg,
-                activeBackend: .ane
+                activeBackend: .gpu
             ))
         }
         // Release ASR weights before loading Gemma 4 + RF-DETR to keep unified memory low

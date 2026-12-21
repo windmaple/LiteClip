@@ -527,7 +527,7 @@ public enum PipelineStage: String, Sendable {
     case idle = "Idle"
     case preparingModels = "Preparing Models"
     case extractingAudio = "Extracting Audio"
-    case transcribing = "Transcribing (Qwen3-ASR 0.6B ANE)"
+    case transcribing = "Transcribing (Qwen3-ASR 0.6B GPU)"
     case analyzingClips = "Finding Viral Clips (Gemma 4)"
     case reframing = "Auto-Reframing Speakers (RF-DETR ANE)"
     case rendering = "Rendering Shorts & Dynamic Subtitles"

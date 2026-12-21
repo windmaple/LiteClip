@@ -5,16 +5,16 @@ public enum Qwen3ASRError: LocalizedError {
 
     public var errorDescription: String? {
         switch self {
-        case .runtimeError(let msg): return "Qwen3-ASR Core AI ANE error: \(msg)"
+        case .runtimeError(let msg): return "Qwen3-ASR LiteRT error: \(msg)"
         }
     }
 }
 
-/// On-device multilingual speech-to-text using `Ray00000/Qwen3-ASR-0.6B-CoreAI-ANE`
-/// running natively on the Apple Neural Engine (ANE) via macOS 27+ `CoreAI.framework` (~20x real-time).
+/// On-device multilingual speech-to-text using `litert-community/Qwen3-ASR-0.6B`
+/// (`qwen3_asr_0.6b_5s_i8.litertlm`) running natively via LiteRT on Metal GPU (with automatic CPU fallback).
 public final class Qwen3ASREngine: @unchecked Sendable {
     private let lock = NSLock()
-    private var aneEngine: Qwen3CoreAIANEEngine?
+    private var runner: Qwen3LiteRTASRRunner?
     private var loadedModelPath: String?
 
     public init() {}
@@ -25,36 +25,40 @@ public final class Qwen3ASREngine: @unchecked Sendable {
 
     public func unload() {
         lock.lock()
-        aneEngine = nil
+        runner = nil
         loadedModelPath = nil
         lock.unlock()
     }
 
     public func ensureLoaded(
         progress: (@Sendable (Double, String) -> Void)? = nil
-    ) async throws -> LiteClipModelSpec {
+    ) async throws -> (spec: LiteClipModelSpec, backend: HardwareBackend) {
         let spec = ModelRegistry.shared.preferredASRSpec()
-        let modelFolderURL = try await ModelRegistry.shared.ensureModel(spec, progress: { frac, msg in
+        let modelFileURL = try await ModelRegistry.shared.ensureModel(spec, progress: { frac, msg in
             progress?(frac * 0.75, msg)
         })
 
         lock.lock()
-        let alreadyLoaded = (aneEngine != nil && loadedModelPath == modelFolderURL.path)
-        lock.unlock()
-        if alreadyLoaded {
-            return spec
+        if let existing = runner, loadedModelPath == modelFileURL.path {
+            let backend = existing.activeBackend
+            lock.unlock()
+            return (spec, backend)
         }
+        lock.unlock()
 
-        progress?(0.85, "Loading Qwen3-ASR 0.6B on Apple Neural Engine (ANE)...")
-        let engine = try await Qwen3CoreAIANEEngine(modelFolderURL: modelFolderURL)
+        progress?(0.82, "Loading Qwen3-ASR 0.6B via LiteRT (Metal GPU)...")
+        let cacheDir = ModelRegistry.shared.cacheDir(for: spec.id).path
+        let created = try await Task.detached(priority: .userInitiated) {
+            try Qwen3LiteRTASRRunner(modelURL: modelFileURL, cacheDirPath: cacheDir)
+        }.value
 
         lock.lock()
-        aneEngine = engine
-        loadedModelPath = modelFolderURL.path
+        runner = created
+        loadedModelPath = modelFileURL.path
         lock.unlock()
 
-        progress?(1.0, "Qwen3-ASR 0.6B ready on ANE")
-        return spec
+        progress?(1.0, "Qwen3-ASR 0.6B ready on \(created.activeBackend.badgeLabel)")
+        return (spec, created.activeBackend)
     }
 
     /// Transcribes a full video file into timed segments + energy-aligned word timings.
@@ -63,15 +67,15 @@ public final class Qwen3ASREngine: @unchecked Sendable {
         progress: (@Sendable (Double, String) -> Void)? = nil
     ) async throws -> TranscriptResult {
         let startClock = CFAbsoluteTimeGetCurrent()
-        let spec = try await ensureLoaded(progress: { frac, msg in
+        let (spec, activeBackend) = try await ensureLoaded(progress: { frac, msg in
             progress?(frac * 0.15, msg)
         })
 
         lock.lock()
-        let engine = aneEngine
+        let engine = runner
         lock.unlock()
         guard let engine else {
-            throw Qwen3ASRError.runtimeError("Qwen3-ASR 0.6B ANE engine is not loaded.")
+            throw Qwen3ASRError.runtimeError("Qwen3-ASR 0.6B LiteRT engine is not loaded.")
         }
 
         progress?(0.18, "Extracting 16 kHz mono audio...")
@@ -85,35 +89,91 @@ public final class Qwen3ASREngine: @unchecked Sendable {
         var languageCounts: [String: Int] = [:]
         var nextSegmentID = 1
 
+        // Fixed 5.0s encoder window with 3.5s stride (1.5s overlap) for continuous spans > 5.0s
+        let windowSamples5s = Qwen3WhisperLogMel.windowSamples // 80,000 samples (5.0s)
+        let strideSamples = 56_000                             // 3.5s stride -> 1.5s overlap
+
         let totalWindows = max(1, windows.count)
         for (idx, window) in windows.enumerated() {
             try Task.checkCancellation()
             let frac = 0.22 + 0.76 * (Double(idx) / Double(totalWindows))
             progress?(
                 frac,
-                "Transcribing on ANE window \(idx + 1)/\(totalWindows) (\(SRTFormatter.formatShortTimestamp(window.start)) - \(SRTFormatter.formatShortTimestamp(window.end)))..."
+                "Transcribing on \(activeBackend.badgeLabel) window \(idx + 1)/\(totalWindows) (\(SRTFormatter.formatShortTimestamp(window.start)) - \(SRTFormatter.formatShortTimestamp(window.end)))..."
             )
 
             let startSample = max(0, min(samples.count, Int((window.start * 16_000.0).rounded())))
             let endSample = max(startSample, min(samples.count, Int((window.end * 16_000.0).rounded())))
-            guard endSample - startSample >= 3200 else { continue } // >= 0.2s
+            let spanCount = endSample - startSample
+            guard spanCount >= 3200 else { continue } // >= 0.2s
 
-            let slice = samples[startSample..<endSample]
-            let output = try await engine.transcribeSamples(slice, maxOutputTokens: 384)
-            let cleaned = output.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            let spanSlice = samples[startSample..<endSample]
+            var mergedText = ""
+            var windowLanguage: String?
+
+            if spanCount <= windowSamples5s + 800 {
+                // Single 5.0s pass (zero overlap needed)
+                let sliceEnd = min(endSample, startSample + windowSamples5s)
+                let output = try await Task.detached(priority: .userInitiated) {
+                    try engine.transcribeWindow5s(samples[startSample..<sliceEnd], maxOutputTokens: 128)
+                }.value
+                mergedText = output.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                windowLanguage = output.language
+            } else {
+                // Overlapping 5.0s sliding windows across the pause-bounded speech span
+                var subStarts: [Int] = []
+                var cursor = startSample
+                while cursor < endSample {
+                    subStarts.append(cursor)
+                    if cursor + windowSamples5s >= endSample {
+                        break
+                    }
+                    let nextCursor = cursor + strideSamples
+                    if endSample - nextCursor < 24_000 { // < 1.5s tail left -> anchor final 5.0s window to endSample
+                        let tailStart = max(startSample, endSample - windowSamples5s)
+                        if tailStart > cursor + 8_000 {
+                            subStarts.append(tailStart)
+                        }
+                        break
+                    }
+                    cursor = nextCursor
+                }
+
+                for sStart in subStarts {
+                    try Task.checkCancellation()
+                    let sEnd = min(endSample, sStart + windowSamples5s)
+                    guard sEnd - sStart >= 3200 else { continue }
+                    let output = try await Task.detached(priority: .userInitiated) {
+                        try engine.transcribeWindow5s(samples[sStart..<sEnd], maxOutputTokens: 128)
+                    }.value
+                    let piece = output.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if let lang = output.language, !lang.isEmpty {
+                        windowLanguage = windowLanguage ?? lang
+                        languageCounts[lang, default: 0] += 1
+                    }
+                    guard !piece.isEmpty else { continue }
+                    if mergedText.isEmpty {
+                        mergedText = piece
+                    } else {
+                        mergedText = Self.mergeOverlappingTranscripts(mergedText, piece)
+                    }
+                }
+            }
+
+            let cleaned = mergedText.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !cleaned.isEmpty else { continue }
 
-            if let lang = output.language, !lang.isEmpty {
+            if let lang = windowLanguage, !lang.isEmpty {
                 languageCounts[lang, default: 0] += 1
             }
 
             // Refine each VAD window into crisp sentence-level subtitle cues with energy-aligned word timing
             let subCues = Self.splitIntoTimedSegments(
                 text: cleaned,
-                language: output.language,
+                language: windowLanguage,
                 windowStart: window.start,
                 windowEnd: window.end,
-                windowSamples: slice,
+                windowSamples: spanSlice,
                 startingID: nextSegmentID
             )
             nextSegmentID += subCues.count
@@ -123,7 +183,7 @@ public final class Qwen3ASREngine: @unchecked Sendable {
         let stitchedSegments = Self.stitchBrokenWindowSeams(allSegments)
         let dominantLanguage = languageCounts.max(by: { $0.value < $1.value })?.key
         let elapsed = CFAbsoluteTimeGetCurrent() - startClock
-        progress?(1.0, String(format: "Transcribed %d segments on ANE in %.1fs (%.1fx RT)", stitchedSegments.count, elapsed, totalDuration / max(0.1, elapsed)))
+        progress?(1.0, String(format: "Transcribed %d segments on %@ in %.1fs (%.1fx RT)", stitchedSegments.count, activeBackend.badgeLabel, elapsed, totalDuration / max(0.1, elapsed)))
 
         return TranscriptResult(
             videoPath: videoURL.path,
@@ -131,9 +191,153 @@ public final class Qwen3ASREngine: @unchecked Sendable {
             language: dominantLanguage,
             segments: stitchedSegments,
             modelID: spec.id,
-            backend: .ane,
+            backend: activeBackend,
             elapsedSeconds: elapsed
         )
+    }
+
+    // MARK: - Overlapping 5-Second Window Seam Merger
+
+    /// Merges two consecutive overlapping 5-second ASR window transcripts by finding the longest
+    /// matching anchor across the overlap region (tolerating up to 3 chopped/corrupted edge words
+    /// right where the 5-second hard window boundary fell).
+    public static func mergeOverlappingTranscripts(_ previous: String, _ next: String) -> String {
+        let lhs = previous.trimmingCharacters(in: .whitespacesAndNewlines)
+        let rhs = next.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !lhs.isEmpty else { return rhs }
+        guard !rhs.isEmpty else { return lhs }
+
+        // Handle space-less CJK transcripts at character granularity
+        if isCJKHeavy(lhs) && isCJKHeavy(rhs) && !lhs.contains(" ") && !rhs.contains(" ") {
+            return mergeOverlappingCJK(lhs, rhs)
+        }
+
+        let prevWords = splitOverlapWords(lhs)
+        let nextWords = splitOverlapWords(rhs)
+        guard !prevWords.isEmpty else { return rhs }
+        guard !nextWords.isEmpty else { return lhs }
+
+        let prevNorm = prevWords.map(normalizeWordForOverlap)
+        let nextNorm = nextWords.map(normalizeWordForOverlap)
+
+        let searchPrevStart = max(0, prevWords.count - 18)
+        let maxNextStart = min(nextWords.count - 1, 6)
+        let maxTailTrim = 3
+
+        var bestPrevIdx = -1
+        var bestNextIdx = -1
+        var bestMatchLen = 0
+        var bestScore = -1_000_000
+
+        for pIdx in searchPrevStart..<prevWords.count {
+            for nIdx in 0...maxNextStart {
+                guard !prevNorm[pIdx].isEmpty && prevNorm[pIdx] == nextNorm[nIdx] else { continue }
+                var len = 0
+                while pIdx + len < prevWords.count &&
+                      nIdx + len < nextWords.count &&
+                      !prevNorm[pIdx + len].isEmpty &&
+                      prevNorm[pIdx + len] == nextNorm[nIdx + len] {
+                    len += 1
+                }
+                let tailTrim = prevWords.count - (pIdx + len)
+                guard tailTrim <= maxTailTrim else { continue }
+
+                // Require >= 2 matching words whenever either edge was trimmed, or >= 1 non-trivial word at exact boundary
+                if tailTrim > 0 || nIdx > 0 {
+                    guard len >= 2 else { continue }
+                } else {
+                    guard len >= 2 || prevNorm[pIdx].count >= 4 else { continue }
+                }
+
+                // Prefer longest anchor, then minimal edge trimming
+                let score = len * 100 - tailTrim * 18 - nIdx * 12
+                if score > bestScore || (score == bestScore && len > bestMatchLen) {
+                    bestScore = score
+                    bestMatchLen = len
+                    bestPrevIdx = pIdx
+                    bestNextIdx = nIdx
+                }
+            }
+        }
+
+        if bestPrevIdx >= 0 && bestNextIdx >= 0 {
+            var merged = Array(prevWords[0..<bestPrevIdx])
+            var rhsSlice = Array(nextWords[bestNextIdx...])
+            // If the anchor word was lowercase mid-sentence in `prev` but capitalized because `next`
+            // started a fresh window there, preserve `prev`'s natural lowercase form.
+            if bestPrevIdx > 0, bestPrevIdx < prevWords.count,
+               let firstPrevChar = prevWords[bestPrevIdx].first, firstPrevChar.isLowercase,
+               let nextAnchor = rhsSlice.first,
+               let firstNextChar = nextAnchor.first, firstNextChar.isUppercase,
+               let secondNextChar = nextAnchor.dropFirst().first, secondNextChar.isLowercase,
+               !nextAnchor.hasPrefix("I'") && nextAnchor != "I" {
+                rhsSlice[0] = firstNextChar.lowercased() + nextAnchor.dropFirst()
+            }
+            merged.append(contentsOf: rhsSlice)
+            return merged.joined(separator: " ")
+        }
+
+        return lhs + " " + rhs
+    }
+
+    /// Splits on whitespace and isolates em-dash / en-dash compound boundaries (e.g. `fees—that`)
+    /// so punctuation-joined words still align cleanly across overlapping 5-second ASR windows.
+    private static func splitOverlapWords(_ text: String) -> [String] {
+        let separated = text
+            .replacingOccurrences(of: "—", with: " - ")
+            .replacingOccurrences(of: "–", with: " - ")
+        return separated.split(whereSeparator: { $0.isWhitespace }).map(String.init)
+    }
+
+    private static func normalizeWordForOverlap(_ word: String) -> String {
+        let stripped = word.trimmingCharacters(in: CharacterSet.punctuationCharacters.union(.symbols))
+        return stripped.lowercased()
+    }
+
+    private static func isCJKHeavy(_ text: String) -> Bool {
+        let scalars = text.unicodeScalars
+        guard !scalars.isEmpty else { return false }
+        let cjk = scalars.filter { s in
+            switch s.value {
+            case 0x4E00...0x9FFF, 0x3400...0x4DBF, 0x3040...0x30FF, 0xAC00...0xD7AF: return true
+            default: return false
+            }
+        }.count
+        return cjk * 3 >= scalars.count
+    }
+
+    private static func mergeOverlappingCJK(_ lhs: String, _ rhs: String) -> String {
+        let pChars = Array(lhs)
+        let nChars = Array(rhs)
+        let searchStart = max(0, pChars.count - 24)
+        let maxNStart = min(nChars.count - 1, 6)
+        let maxTailTrim = 4
+
+        var bestP = -1
+        var bestN = -1
+        var bestScore = -1_000_000
+
+        for pIdx in searchStart..<pChars.count {
+            for nIdx in 0...maxNStart {
+                guard pChars[pIdx] == nChars[nIdx] else { continue }
+                var len = 0
+                while pIdx + len < pChars.count && nIdx + len < nChars.count && pChars[pIdx + len] == nChars[nIdx + len] {
+                    len += 1
+                }
+                let tailTrim = pChars.count - (pIdx + len)
+                guard tailTrim <= maxTailTrim, len >= 2 else { continue }
+                let score = len * 100 - tailTrim * 15 - nIdx * 12
+                if score > bestScore {
+                    bestScore = score
+                    bestP = pIdx
+                    bestN = nIdx
+                }
+            }
+        }
+        if bestP >= 0 && bestN >= 0 {
+            return String(pChars[0..<bestP]) + String(nChars[bestN...])
+        }
+        return lhs + rhs
     }
 
     // MARK: - Output Parsing

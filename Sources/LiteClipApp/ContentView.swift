@@ -186,7 +186,7 @@ struct ContentView: View {
                         Text(vm.isRunning ? "Analyzing your video on-device..." : "No clips generated yet")
                             .font(.subheadline.weight(.semibold))
                             .foregroundColor(.white.opacity(0.65))
-                        Text("Qwen3-ASR 0.6B (ANE) -> \(vm.config.llmModel.shortName) (Metal GPU) -> RF-DETR (ANE)")
+                        Text("Qwen3-ASR 0.6B (Metal GPU) -> \(vm.config.llmModel.shortName) (Metal GPU) -> RF-DETR (ANE)")
                             .font(.caption)
                             .foregroundColor(.white.opacity(0.4))
                             .multilineTextAlignment(.center)
