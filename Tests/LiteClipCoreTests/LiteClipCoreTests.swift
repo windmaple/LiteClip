@@ -1,8 +1,8 @@
 import Foundation
 import XCTest
-@testable import SmartClipCore
+@testable import LiteClipCore
 
-final class SmartClipCoreTests: XCTestCase {
+final class LiteClipCoreTests: XCTestCase {
     func testWordTimingSynthesisAndChunking() {
         let words = SRTFormatter.synthesizeWordTimings(
             text: "This single trick changes everything for creators!",
@@ -78,12 +78,12 @@ final class SmartClipCoreTests: XCTestCase {
         XCTAssertEqual(deduped[0].endTime, 45.0, accuracy: 0.01)
         XCTAssertEqual(deduped[1].score, 88)
 
-        // Verify wrapped {"clips": [...]} JSON (emitted by Qwen4 35B-A3B)
-        let wrappedQwenOutput = """
+        // Verify wrapped {"clips": [...]} JSON handling
+        let wrappedOutput = """
         {"clips":[{"start":10.0,"end":45.0,"title":"Wrapped Clip","hook":"Hook","reason":"Reason","score":91,"keywords":["AI"]}]}
         """
         let parsedWrapped = Gemma4ClipAnalyzer.parseClipCandidatesJSON(
-            wrappedQwenOutput,
+            wrappedOutput,
             allSegments: segments,
             videoDuration: 90.0,
             minSec: 15.0,
@@ -126,18 +126,15 @@ final class SmartClipCoreTests: XCTestCase {
             clipStart: 0, clipEnd: 2.5, keyframes: smoothed,
             modelID: "rfdetr-nano-ane", backend: .ane, isFullyAccelerated: true, averageLatencyMs: 21.0
         )
-        // Before cut stays on left speaker; at cut snaps cleanly to right speaker
         XCTAssertLessThan(track.centerX(atRelativeTime: 1.4), 0.35)
         XCTAssertGreaterThan(track.centerX(atRelativeTime: 1.5), 0.70)
     }
 
     func testVADChunkerRespectsMaxWindow() {
-        // 65 seconds of synthetic speech-like bursts
         let sr = 16_000
         var samples = [Float](repeating: 0, count: sr * 65)
         for i in 0..<samples.count {
             let sec = Double(i) / Double(sr)
-            // Brief pauses every 12 seconds
             let inPause = (sec.truncatingRemainder(dividingBy: 12.0)) > 11.2
             samples[i] = inPause ? 0.001 : 0.25 * sin(Float(sec) * 440.0 * 2 * .pi)
         }
@@ -146,22 +143,32 @@ final class SmartClipCoreTests: XCTestCase {
         XCTAssertTrue(windows.allSatisfy { ($0.end - $0.start) <= 26.5 })
     }
 
-    func testLLMOptionParsingAndModelSpecs() {
-        XCTAssertEqual(ClipLLMOption.parseCLI("4k"), .gemma4E2BANE4k)
-        XCTAssertEqual(ClipLLMOption.parseCLI("32k"), .gemma4E2BANE32k)
+    func testModelStackAndClipLengthPresets() {
+        XCTAssertEqual(ClipLLMOption.allCases, [.gemma4_26B_A4B_GPU])
+        XCTAssertEqual(ClipLLMOption.parseCLI("gemma4"), .gemma4_26B_A4B_GPU)
         XCTAssertEqual(ClipLLMOption.parseCLI("gemma4-26b"), .gemma4_26B_A4B_GPU)
-        XCTAssertEqual(ClipLLMOption.parseCLI("e27b"), .gemma4_26B_A4B_GPU)
-        XCTAssertEqual(ClipLLMOption.parseCLI("qwen4-q2"), .qwen4_35B_A3B_Q2_GPU)
-        XCTAssertEqual(ClipLLMOption.parseCLI("qwen4"), .qwen4_35B_A3B_Q3_GPU)
-        XCTAssertEqual(ClipLLMOption.parseCLI("qwen4-q4"), .qwen4_35B_A3B_Q4_GPU)
+        XCTAssertEqual(ClipLLMOption.parseCLI("gemma4-27b"), .gemma4_26B_A4B_GPU)
+        XCTAssertNil(ClipLLMOption.parseCLI("qwen4"))
 
-        XCTAssertEqual(SmartClipModelSpec.spec(withID: "gemma4-26b-a4b-gpu")?.repoID, "litert-community/gemma-4-26B-A4B-it-litert-lm")
-        XCTAssertEqual(SmartClipModelSpec.spec(withID: "qwen4-35b-a3b-q3-gpu")?.repoID, "litert-community/Qwen4-35B-A3B")
-        XCTAssertEqual(SmartClipModelSpec.spec(withID: "qwen4-35b-a3b-q3-gpu")?.preferredBackend, .gpu)
+        XCTAssertEqual(LiteClipModelSpec.spec(withID: "gemma4-26b-a4b-gpu")?.repoID, "litert-community/gemma-4-26B-A4B-it-litert-lm")
+        XCTAssertEqual(LiteClipModelSpec.spec(withID: "qwen3-asr-0.6b-ane")?.repoID, "Ray00000/Qwen3-ASR-0.6B-CoreAI-ANE")
+        XCTAssertEqual(LiteClipModelSpec.spec(withID: "qwen3-asr-0.6b-ane")?.preferredBackend, .ane)
+        XCTAssertTrue(LiteClipModelSpec.qwen3ASR06BANE.isDirectoryBundle)
+
+        var cfg = PipelineConfig()
+        XCTAssertEqual(cfg.llmModel, .gemma4_26B_A4B_GPU)
+        XCTAssertEqual(cfg.lengthPreset, .short15s)
+        XCTAssertEqual(cfg.minClipSeconds, 10)
+        XCTAssertEqual(cfg.maxClipSeconds, 20)
+        cfg.lengthPreset = .medium30s
+        XCTAssertEqual(cfg.minClipSeconds, 20)
+        XCTAssertEqual(cfg.maxClipSeconds, 40)
+        XCTAssertEqual(ClipLengthPreset.parseCLI("15s"), .short15s)
+        XCTAssertEqual(ClipLengthPreset.parseCLI("auto"), .auto)
     }
 
     func testModelRemovalDeletesOwnedWeightsAndCompiledCache() throws {
-        let testSpec = SmartClipModelSpec(
+        let testSpec = LiteClipModelSpec(
             id: "unit-test-dummy-model-\(UUID().uuidString)",
             displayName: "Dummy Test Model",
             role: .llm,
@@ -181,12 +188,12 @@ final class SmartClipCoreTests: XCTestCase {
         let cacheArtifact = compiledCacheDir.appendingPathComponent("compiled.bin")
         try Data(repeating: 0xCD, count: 200_000).write(to: cacheArtifact)
 
-        if case .smartClipOwned(let url, let mBytes, let cBytes) = registry.cacheLocation(for: testSpec) {
+        if case .liteClipOwned(let url, let mBytes, let cBytes) = registry.cacheLocation(for: testSpec) {
             XCTAssertEqual(url.path, modelURL.path)
             XCTAssertEqual(mBytes, 1_500_000)
             XCTAssertEqual(cBytes, 200_000)
         } else {
-            XCTFail("Expected smartClipOwned cache location")
+            XCTFail("Expected liteClipOwned cache location")
         }
 
         let freed = try registry.removeModel(testSpec)

@@ -1,5 +1,5 @@
 import AVKit
-import SmartClipCore
+import LiteClipCore
 import SwiftUI
 
 /// Native AVPlayerView wrapper with clean no-chrome fill presentation inside the phone frame.

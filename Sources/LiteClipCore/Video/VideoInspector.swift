@@ -185,7 +185,7 @@ public enum VideoInspector {
             throw VideoInspectorError.audioExtractionFailed("AVFoundation failed and ffmpeg is not installed.")
         }
         let tempRaw = FileManager.default.temporaryDirectory
-            .appendingPathComponent("smartclip_pcm_\(UUID().uuidString).f32")
+            .appendingPathComponent("liteclip_pcm_\(UUID().uuidString).f32")
         defer { try? FileManager.default.removeItem(at: tempRaw) }
 
         var args: [String] = ["-y"]

@@ -1,8 +1,8 @@
-import SmartClipCore
+import LiteClipCore
 import SwiftUI
 
 struct ContentView: View {
-    @ObservedObject var vm: SmartClipViewModel
+    @ObservedObject var vm: LiteClipViewModel
     @State private var leftTab: LeftTab = .clips
 
     enum LeftTab: String, CaseIterable {
@@ -41,8 +41,8 @@ struct ContentView: View {
     private var topToolbar: some View {
         HStack(spacing: 12) {
             HStack(spacing: 8) {
-                SmartClipLogoView(size: 24)
-                Text("SmartClip")
+                LiteClipLogoView(size: 24)
+                Text("LiteClip")
                     .font(.system(size: 15, weight: .black, design: .rounded))
                     .foregroundColor(.white)
             }
@@ -130,7 +130,7 @@ struct ContentView: View {
         .background(Color.black.opacity(0.35))
     }
 
-    // MARK: - 3-Pane SmartClip Studio
+    // MARK: - 3-Pane LiteClip Studio
 
     private var studioWorkspace: some View {
         HSplitView {
@@ -186,7 +186,7 @@ struct ContentView: View {
                         Text(vm.isRunning ? "Analyzing your video on-device..." : "No clips generated yet")
                             .font(.subheadline.weight(.semibold))
                             .foregroundColor(.white.opacity(0.65))
-                        Text("Qwen3-ASR (GPU) -> \(vm.config.llmModel.shortName) (\(vm.config.llmModel.preferredBackend.badgeLabel)) -> RF-DETR (ANE)")
+                        Text("Qwen3-ASR 0.6B (ANE) -> Gemma 4 26B-A4B (Metal GPU) -> RF-DETR (ANE)")
                             .font(.caption)
                             .foregroundColor(.white.opacity(0.4))
                             .multilineTextAlignment(.center)
@@ -441,6 +441,13 @@ struct ContentView: View {
                         Toggle("AI Active-Speaker Reframe (RF-DETR ANE)", isOn: $vm.config.enableAutoReframe)
                             .font(.system(size: 12))
 
+                        Picker("Next Run Length", selection: $vm.config.lengthPreset) {
+                            ForEach(ClipLengthPreset.allCases) { preset in
+                                Text(preset.displayName).tag(preset)
+                            }
+                        }
+                        .font(.system(size: 12))
+
                         HStack {
                             VStack(alignment: .leading, spacing: 4) {
                                 Text("Start \(SRTFormatter.formatShortTimestamp(clip.startTime))")
@@ -559,10 +566,19 @@ struct ContentView: View {
                             .font(.headline)
                             .foregroundColor(.white)
                         Stepper("Max Viral Clips: \(vm.config.maxClips)", value: $vm.config.maxClips, in: 1...8)
-                        Picker("Clip LLM", selection: $vm.config.llmModel) {
-                            ForEach(ClipLLMOption.allCases) { opt in
-                                Text(opt.displayName).tag(opt)
+                        Picker("Clip Length", selection: $vm.config.lengthPreset) {
+                            ForEach(ClipLengthPreset.allCases) { preset in
+                                Text(preset.displayName).tag(preset)
                             }
+                        }
+                        HStack {
+                            Text("Clip LLM")
+                                .font(.system(size: 12))
+                                .foregroundColor(.white.opacity(0.75))
+                            Spacer()
+                            Text(vm.config.llmModel.displayName)
+                                .font(.system(size: 12, weight: .semibold))
+                                .foregroundColor(.white)
                         }
                         Toggle("AI Active-Speaker Reframe", isOn: $vm.config.enableAutoReframe)
                     }

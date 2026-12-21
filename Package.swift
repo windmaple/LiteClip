@@ -2,14 +2,14 @@
 import PackageDescription
 
 let package = Package(
-    name: "SmartClip",
+    name: "LiteClip",
     platforms: [
         .macOS(.v15)
     ],
     products: [
-        .library(name: "SmartClipCore", targets: ["SmartClipCore"]),
-        .executable(name: "SmartClip", targets: ["SmartClipApp"]),
-        .executable(name: "smartclip-cli", targets: ["smartclip-cli"])
+        .library(name: "LiteClipCore", targets: ["LiteClipCore"]),
+        .executable(name: "LiteClip", targets: ["LiteClipApp"]),
+        .executable(name: "liteclip-cli", targets: ["liteclip-cli"])
     ],
     targets: [
         // Official Google AI Edge LiteRT-LM v0.21.0 macOS binary (includes both LiteRT-LM & LiteRT C runtime)
@@ -25,12 +25,12 @@ let package = Package(
             publicHeadersPath: "include"
         ),
         .target(
-            name: "SmartClipCore",
+            name: "LiteClipCore",
             dependencies: [
                 "CLiteRTLM_mac",
                 "CLiteRTBridge"
             ],
-            path: "Sources/SmartClipCore",
+            path: "Sources/LiteClipCore",
             swiftSettings: [
                 .swiftLanguageMode(.v5)
             ],
@@ -47,9 +47,9 @@ let package = Package(
             ]
         ),
         .executableTarget(
-            name: "SmartClipApp",
-            dependencies: ["SmartClipCore"],
-            path: "Sources/SmartClipApp",
+            name: "LiteClipApp",
+            dependencies: ["LiteClipCore"],
+            path: "Sources/LiteClipApp",
             swiftSettings: [
                 .swiftLanguageMode(.v5)
             ],
@@ -62,17 +62,17 @@ let package = Package(
             ]
         ),
         .executableTarget(
-            name: "smartclip-cli",
-            dependencies: ["SmartClipCore"],
-            path: "Sources/smartclip-cli",
+            name: "liteclip-cli",
+            dependencies: ["LiteClipCore"],
+            path: "Sources/liteclip-cli",
             swiftSettings: [
                 .swiftLanguageMode(.v5)
             ]
         ),
         .testTarget(
-            name: "SmartClipCoreTests",
-            dependencies: ["SmartClipCore"],
-            path: "Tests/SmartClipCoreTests",
+            name: "LiteClipCoreTests",
+            dependencies: ["LiteClipCore"],
+            path: "Tests/LiteClipCoreTests",
             swiftSettings: [
                 .swiftLanguageMode(.v5)
             ]

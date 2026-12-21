@@ -1,4 +1,4 @@
-import SmartClipCore
+import LiteClipCore
 import SwiftUI
 
 struct ClipCardView: View {

@@ -1,11 +1,11 @@
 import AppKit
 import AVFoundation
 import Foundation
-import SmartClipCore
+import LiteClipCore
 import SwiftUI
 
 @MainActor
-public final class SmartClipViewModel: ObservableObject {
+public final class LiteClipViewModel: ObservableObject {
     // Source Video
     @Published public var sourceVideoURL: URL?
     @Published public var playableVideoURL: URL?
@@ -24,7 +24,7 @@ public final class SmartClipViewModel: ObservableObject {
     @Published public var transcript: TranscriptResult?
     @Published public var clips: [ViralClipCandidate] = []
     @Published public var selectedClipID: UUID?
-    @Published public var lastGemmaBackend: HardwareBackend = ModelRegistry.supportsAppleCoreAIANE ? .ane : .gpu
+    @Published public var lastGemmaBackend: HardwareBackend = .gpu
     @Published public var lastVisionBackend: HardwareBackend = ModelRegistry.supportsAppleCoreAIANE ? .ane : .gpu
     @Published public var lastTotalElapsedSeconds: Double?
 
@@ -43,7 +43,7 @@ public final class SmartClipViewModel: ObservableObject {
     @Published public var modelStatusBanner: String?
     @Published public var showSettingsSheet: Bool = false
 
-    private let pipeline = SmartClipPipeline()
+    private let pipeline = LiteClipPipeline()
     private var activeTask: Task<Void, Never>?
 
     public init() {
@@ -63,7 +63,7 @@ public final class SmartClipViewModel: ObservableObject {
     public func refreshModelCacheStatus() {
         var found: Set<String> = []
         var locations: [String: ModelCacheLocation] = [:]
-        for spec in SmartClipModelSpec.allSpecs {
+        for spec in LiteClipModelSpec.allSpecs {
             let loc = ModelRegistry.shared.cacheLocation(for: spec)
             locations[spec.id] = loc
             if loc.isAvailable {
@@ -82,7 +82,7 @@ public final class SmartClipViewModel: ObservableObject {
         panel.allowedContentTypes = [.movie, .mpeg4Movie, .quickTimeMovie]
         panel.allowsMultipleSelection = false
         panel.canChooseDirectories = false
-        panel.title = "Choose a Long Video for SmartClip"
+        panel.title = "Choose a Long Video for LiteClip"
         if panel.runModal() == .OK, let url = panel.url {
             loadVideo(url: url, autoStart: true)
         }
@@ -131,7 +131,7 @@ public final class SmartClipViewModel: ObservableObject {
         progress = PipelineProgress(stage: .idle, fraction: 0, message: "Drop a video to begin")
     }
 
-    // MARK: - Full SmartClip Pipeline
+    // MARK: - Full LiteClip Pipeline
 
     public func startFullPipeline() {
         guard let videoURL = sourceVideoURL else { return }
@@ -277,7 +277,7 @@ public final class SmartClipViewModel: ObservableObject {
 
     // MARK: - Model Pre-Download & Removal
 
-    public func downloadModel(_ spec: SmartClipModelSpec) {
+    public func downloadModel(_ spec: LiteClipModelSpec) {
         guard !isDownloadingModels else { return }
         isDownloadingModels = true
         modelStatusBanner = nil
@@ -286,7 +286,7 @@ public final class SmartClipViewModel: ObservableObject {
 
         Task {
             do {
-                if spec.preferredBackend == .ane && ModelRegistry.supportsAppleCoreAIANE {
+                if spec.preferredBackend == .ane && !spec.isDirectoryBundle && ModelRegistry.supportsAppleCoreAIANE {
                     _ = try await LiteRTDispatchManager.shared.ensureAppleCoreAIDispatchDirectory { msg in
                         Task { @MainActor in self.modelDownloadMessage = msg }
                     }
@@ -308,7 +308,7 @@ public final class SmartClipViewModel: ObservableObject {
         }
     }
 
-    public func removeModel(_ spec: SmartClipModelSpec) {
+    public func removeModel(_ spec: LiteClipModelSpec) {
         guard !isRunning && !isDownloadingModels else { return }
         pipeline.unloadAllModels()
         do {
@@ -321,7 +321,7 @@ public final class SmartClipViewModel: ObservableObject {
         }
     }
 
-    public func clearCompiledCache(for spec: SmartClipModelSpec) {
+    public func clearCompiledCache(for spec: LiteClipModelSpec) {
         guard !isRunning else { return }
         pipeline.unloadAllModels()
         let freed = ModelRegistry.shared.clearCompiledCache(for: spec.id)
@@ -337,7 +337,7 @@ public final class SmartClipViewModel: ObservableObject {
             let freed = try ModelRegistry.shared.removeAllOwnedModels()
             refreshModelCacheStatus()
             let sizeStr = ByteCountFormatter.string(fromByteCount: freed, countStyle: .file)
-            modelStatusBanner = "Removed all SmartClip-owned models & caches (freed \(sizeStr))"
+            modelStatusBanner = "Removed all LiteClip-owned models & caches (freed \(sizeStr))"
         } catch {
             errorMessage = error.localizedDescription
         }

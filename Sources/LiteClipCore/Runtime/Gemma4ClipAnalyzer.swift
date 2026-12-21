@@ -14,15 +14,12 @@ public enum Gemma4AnalyzerError: LocalizedError {
 }
 
 /// On-device viral clip discovery, virality scoring, hook generation, and keyword extraction
-/// powered by LiteRT-LM models from `litert-community`:
-/// - Gemma 4 E2B (ANE via Apple Core AI, with Metal GPU fallback)
-/// - Gemma 4 26B-A4B MoE (Metal GPU, MTP speculative decoding, up to 256K context)
-/// - Qwen4 35B-A3B MoE Q2/Q3/Q4 (Metal GPU, long context)
+/// powered by `litert-community/gemma-4-26B-A4B-it-litert-lm` on Metal GPU with MTP speculative decoding.
 public final class Gemma4ClipAnalyzer: @unchecked Sendable {
     private let lock = NSLock()
     private var engineHandle: OpaquePointer?
     private var loadedModelID: String?
-    private var activeBackend: HardwareBackend = .ane
+    private var activeBackend: HardwareBackend = .gpu
 
     public init() {}
 
@@ -42,9 +39,9 @@ public final class Gemma4ClipAnalyzer: @unchecked Sendable {
     }
 
     public func ensureLoaded(
-        option: ClipLLMOption = ModelRegistry.supportsAppleCoreAIANE ? .gemma4E2BANE4k : .gemma4E2BGPU,
+        option: ClipLLMOption = .gemma4_26B_A4B_GPU,
         progress: (@Sendable (Double, String) -> Void)? = nil
-    ) async throws -> (spec: SmartClipModelSpec, backend: HardwareBackend) {
+    ) async throws -> (spec: LiteClipModelSpec, backend: HardwareBackend) {
         let spec = ModelRegistry.shared.spec(for: option)
         let modelURL = try await ModelRegistry.shared.ensureModel(spec, progress: { frac, msg in
             progress?(frac * 0.75, msg)
@@ -182,8 +179,7 @@ public final class Gemma4ClipAnalyzer: @unchecked Sendable {
                 systemPrompt: systemPrompt,
                 userPrompt: userPrompt,
                 maxOutputTokens: 2048,
-                enableSpeculative: config.llmModel.supportsSpeculativeDecoding,
-                useLowEffortThinking: config.llmModel.isQwen4
+                enableSpeculative: config.llmModel.supportsSpeculativeDecoding
             )
             self.lastRawModelOutput = rawReply
 
@@ -236,16 +232,14 @@ public final class Gemma4ClipAnalyzer: @unchecked Sendable {
         systemPrompt: String,
         userPrompt: String,
         maxOutputTokens: Int = 1024,
-        enableSpeculative: Bool = true,
-        useLowEffortThinking: Bool = false
+        enableSpeculative: Bool = true
     ) async throws -> String {
         try await Task.detached(priority: .userInitiated) { [self] in
             try self.generateSync(
                 systemPrompt: systemPrompt,
                 userPrompt: userPrompt,
                 maxOutputTokens: maxOutputTokens,
-                enableSpeculative: enableSpeculative,
-                useLowEffortThinking: useLowEffortThinking
+                enableSpeculative: enableSpeculative
             )
         }.value
     }
@@ -254,8 +248,7 @@ public final class Gemma4ClipAnalyzer: @unchecked Sendable {
         systemPrompt: String,
         userPrompt: String,
         maxOutputTokens: Int,
-        enableSpeculative: Bool,
-        useLowEffortThinking: Bool
+        enableSpeculative: Bool
     ) throws -> String {
         lock.lock()
         defer { lock.unlock() }
@@ -306,23 +299,16 @@ public final class Gemma4ClipAnalyzer: @unchecked Sendable {
             "litert_lm_conversation_config_set_system_message"
         )
 
-        // For Qwen4 (a thinking-native MoE model), `reasoning_effort: "low"` with a capped thinking budget
-        // prevents long-transcript key-echo loops while keeping latency fast.
-        // For Gemma 4, thinking is disabled for fastest direct JSON output.
-        let extraContextJSON = try Self.serializeJSON(
-            useLowEffortThinking
-                ? ["enable_thinking": true, "reasoning_effort": "low"]
-                : ["enable_thinking": false, "reasoning_effort": "off"]
-        )
+        // Disable thinking for fastest direct JSON output from Gemma 4 26B-A4B
+        let extraContextJSON = try Self.serializeJSON(["enable_thinking": false, "reasoning_effort": "off"])
         _ = litert_lm_conversation_config_set_extra_context(convConfig, extraContextJSON)
 
-        let thinkingBudget: Int32 = useLowEffortThinking ? 512 : 0
         var thinkingConfig: OpaquePointer?
         if litert_lm_thinking_config_create(&thinkingConfig) == kLiteRtLmStatusOk,
            let thinkingConfig {
             defer { litert_lm_thinking_config_delete(thinkingConfig) }
-            _ = litert_lm_thinking_config_set_enable_thinking(thinkingConfig, useLowEffortThinking)
-            _ = litert_lm_thinking_config_set_thinking_token_budget(thinkingConfig, thinkingBudget)
+            _ = litert_lm_thinking_config_set_enable_thinking(thinkingConfig, false)
+            _ = litert_lm_thinking_config_set_thinking_token_budget(thinkingConfig, 0)
             _ = litert_lm_conversation_config_set_thinking_config(convConfig, thinkingConfig)
         }
 
@@ -346,8 +332,8 @@ public final class Gemma4ClipAnalyzer: @unchecked Sendable {
         if litert_lm_thinking_config_create(&thinkingConfig) == kLiteRtLmStatusOk,
            let thinkingConfig {
             defer { litert_lm_thinking_config_delete(thinkingConfig) }
-            _ = litert_lm_thinking_config_set_enable_thinking(thinkingConfig, useLowEffortThinking)
-            _ = litert_lm_thinking_config_set_thinking_token_budget(thinkingConfig, thinkingBudget)
+            _ = litert_lm_thinking_config_set_enable_thinking(thinkingConfig, false)
+            _ = litert_lm_thinking_config_set_thinking_token_budget(thinkingConfig, 0)
             _ = litert_lm_conversation_optional_args_set_thinking_config(optionalArgs, thinkingConfig)
         }
 
@@ -497,9 +483,12 @@ public final class Gemma4ClipAnalyzer: @unchecked Sendable {
             start = max(0, min(videoDuration - 1.0, start))
             end = max(start + 3.0, min(videoDuration, end))
 
-            // Enforce reasonable clip length bounds
-            if end - start > maxSec + 8.0 {
+            // Enforce tight clip length bounds around [effectiveMin, maxSec]
+            if end - start > maxSec + 3.0 {
                 end = snapEnd(start + maxSec, in: allSegments)
+                if end - start > maxSec + 3.0 {
+                    end = start + maxSec
+                }
                 end = min(videoDuration, max(start + effectiveMin, end))
             }
             if end - start < effectiveMin && videoDuration >= effectiveMin {

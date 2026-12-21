@@ -1,8 +1,8 @@
 import AppKit
-import SmartClipCore
+import LiteClipCore
 import SwiftUI
 
-enum SmartClipBranding {
+enum LiteClipBranding {
     static let logoImage: NSImage? = {
         if let url = Bundle.main.url(forResource: "AppLogo", withExtension: "png"),
            let img = NSImage(contentsOf: url) {
@@ -22,11 +22,11 @@ enum SmartClipBranding {
     }()
 }
 
-struct SmartClipLogoView: View {
+struct LiteClipLogoView: View {
     let size: CGFloat
 
     var body: some View {
-        if let nsImage = SmartClipBranding.logoImage {
+        if let nsImage = LiteClipBranding.logoImage {
             Image(nsImage: nsImage)
                 .resizable()
                 .interpolation(.high)
@@ -47,10 +47,10 @@ struct SmartClipLogoView: View {
     }
 }
 
-final class SmartClipAppDelegate: NSObject, NSApplicationDelegate {
+final class LiteClipAppDelegate: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.regular)
-        if let icon = SmartClipBranding.logoImage {
+        if let icon = LiteClipBranding.logoImage {
             NSApp.applicationIconImage = icon
         }
         NSApp.activate(ignoringOtherApps: true)
@@ -62,12 +62,12 @@ final class SmartClipAppDelegate: NSObject, NSApplicationDelegate {
 }
 
 @main
-struct SmartClipApp: App {
-    @NSApplicationDelegateAdaptor(SmartClipAppDelegate.self) var appDelegate
-    @StateObject private var vm = SmartClipViewModel()
+struct LiteClipApp: App {
+    @NSApplicationDelegateAdaptor(LiteClipAppDelegate.self) var appDelegate
+    @StateObject private var vm = LiteClipViewModel()
 
     var body: some Scene {
-        WindowGroup("SmartClip") {
+        WindowGroup("LiteClip") {
             ContentView(vm: vm)
                 .frame(minWidth: 1080, minHeight: 700)
         }

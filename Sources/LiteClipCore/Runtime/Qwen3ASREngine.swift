@@ -1,4 +1,3 @@
-import CLiteRTLM
 import Foundation
 
 public enum Qwen3ASRError: LocalizedError {
@@ -6,16 +5,16 @@ public enum Qwen3ASRError: LocalizedError {
 
     public var errorDescription: String? {
         switch self {
-        case .runtimeError(let msg): return "Qwen3-ASR LiteRT-LM error: \(msg)"
+        case .runtimeError(let msg): return "Qwen3-ASR Core AI ANE error: \(msg)"
         }
     }
 }
 
-/// On-device multilingual speech-to-text using `litert-community/Qwen3-ASR-1.7B`
-/// running on Apple Silicon Metal GPU via LiteRT-LM (ANE N/A on `litert-community`).
+/// On-device multilingual speech-to-text using `Ray00000/Qwen3-ASR-0.6B-CoreAI-ANE`
+/// running natively on the Apple Neural Engine (ANE) via macOS 27+ `CoreAI.framework` (~20x real-time).
 public final class Qwen3ASREngine: @unchecked Sendable {
     private let lock = NSLock()
-    private var engineHandle: OpaquePointer?
+    private var aneEngine: Qwen3CoreAIANEEngine?
     private var loadedModelPath: String?
 
     public init() {}
@@ -26,71 +25,35 @@ public final class Qwen3ASREngine: @unchecked Sendable {
 
     public func unload() {
         lock.lock()
-        let handle = engineHandle
-        engineHandle = nil
+        aneEngine = nil
         loadedModelPath = nil
         lock.unlock()
-        if let handle {
-            litert_lm_engine_delete(handle)
-        }
     }
 
     public func ensureLoaded(
         progress: (@Sendable (Double, String) -> Void)? = nil
-    ) async throws -> SmartClipModelSpec {
+    ) async throws -> LiteClipModelSpec {
         let spec = ModelRegistry.shared.preferredASRSpec()
-        let modelURL = try await ModelRegistry.shared.ensureModel(spec, progress: progress)
+        let modelFolderURL = try await ModelRegistry.shared.ensureModel(spec, progress: { frac, msg in
+            progress?(frac * 0.75, msg)
+        })
 
         lock.lock()
-        let alreadyLoaded = (engineHandle != nil && loadedModelPath == modelURL.path)
+        let alreadyLoaded = (aneEngine != nil && loadedModelPath == modelFolderURL.path)
         lock.unlock()
         if alreadyLoaded {
             return spec
         }
 
-        progress?(0.95, "Loading Qwen3-ASR 1.7B on Metal GPU...")
-        let cacheDir = ModelRegistry.shared.cacheDir(for: spec.id).path
-
-        let newHandle: OpaquePointer = try await Task.detached(priority: .userInitiated) {
-            var settings: OpaquePointer?
-            // Qwen3-ASR 1.7B: 28-layer LM on Metal GPU + in-graph Whisper log-mel audio encoder on CPU
-            try Self.check(
-                litert_lm_engine_settings_create(modelURL.path, "gpu", nil, "cpu", &settings),
-                "litert_lm_engine_settings_create(gpu/cpu)"
-            )
-            guard let settings else {
-                throw Qwen3ASRError.runtimeError("Failed to allocate LiteRT-LM settings for Qwen3-ASR.")
-            }
-            defer { litert_lm_engine_settings_delete(settings) }
-
-            try Self.check(
-                litert_lm_engine_settings_set_cache_dir(settings, cacheDir),
-                "litert_lm_engine_settings_set_cache_dir"
-            )
-            try Self.check(
-                litert_lm_engine_settings_set_max_num_tokens(settings, 1024),
-                "litert_lm_engine_settings_set_max_num_tokens"
-            )
-
-            var engine: OpaquePointer?
-            try Self.check(
-                litert_lm_engine_create(settings, &engine),
-                "litert_lm_engine_create(qwen3-asr)"
-            )
-            guard let engine else {
-                throw Qwen3ASRError.runtimeError("LiteRT-LM Qwen3-ASR engine returned NULL.")
-            }
-            return engine
-        }.value
+        progress?(0.85, "Loading Qwen3-ASR 0.6B on Apple Neural Engine (ANE)...")
+        let engine = try await Qwen3CoreAIANEEngine(modelFolderURL: modelFolderURL)
 
         lock.lock()
-        let old = engineHandle
-        engineHandle = newHandle
-        loadedModelPath = modelURL.path
+        aneEngine = engine
+        loadedModelPath = modelFolderURL.path
         lock.unlock()
-        if let old {
-            litert_lm_engine_delete(old)
-        }
+
+        progress?(1.0, "Qwen3-ASR 0.6B ready on ANE")
         return spec
     }
 
@@ -104,6 +67,13 @@ public final class Qwen3ASREngine: @unchecked Sendable {
             progress?(frac * 0.15, msg)
         })
 
+        lock.lock()
+        let engine = aneEngine
+        lock.unlock()
+        guard let engine else {
+            throw Qwen3ASRError.runtimeError("Qwen3-ASR 0.6B ANE engine is not loaded.")
+        }
+
         progress?(0.18, "Extracting 16 kHz mono audio...")
         let samples = try await VideoInspector.extractAudioPCM16kMono(from: videoURL)
         let totalDuration = Double(samples.count) / 16_000.0
@@ -115,29 +85,21 @@ public final class Qwen3ASREngine: @unchecked Sendable {
         var languageCounts: [String: Int] = [:]
         var nextSegmentID = 1
 
-        let tempDir = FileManager.default.temporaryDirectory
-            .appendingPathComponent("smartclip_asr_\(UUID().uuidString)", isDirectory: true)
-        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: tempDir) }
-
         let totalWindows = max(1, windows.count)
         for (idx, window) in windows.enumerated() {
             try Task.checkCancellation()
             let frac = 0.22 + 0.76 * (Double(idx) / Double(totalWindows))
             progress?(
                 frac,
-                "Transcribing speech window \(idx + 1)/\(totalWindows) (\(SRTFormatter.formatShortTimestamp(window.start)) - \(SRTFormatter.formatShortTimestamp(window.end)))..."
+                "Transcribing on ANE window \(idx + 1)/\(totalWindows) (\(SRTFormatter.formatShortTimestamp(window.start)) - \(SRTFormatter.formatShortTimestamp(window.end)))..."
             )
 
             let startSample = max(0, min(samples.count, Int((window.start * 16_000.0).rounded())))
             let endSample = max(startSample, min(samples.count, Int((window.end * 16_000.0).rounded())))
             guard endSample - startSample >= 3200 else { continue } // >= 0.2s
 
-            let wavURL = tempDir.appendingPathComponent("chunk_\(idx).wav")
-            try VideoInspector.writeWAV16kMono(samples: samples[startSample..<endSample], to: wavURL)
-            defer { try? FileManager.default.removeItem(at: wavURL) }
-
-            let output = try await transcribeWAV(at: wavURL.path)
+            let slice = samples[startSample..<endSample]
+            let output = try await engine.transcribeSamples(slice, maxOutputTokens: 384)
             let cleaned = output.text.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !cleaned.isEmpty else { continue }
 
@@ -151,7 +113,7 @@ public final class Qwen3ASREngine: @unchecked Sendable {
                 language: output.language,
                 windowStart: window.start,
                 windowEnd: window.end,
-                windowSamples: samples[startSample..<endSample],
+                windowSamples: slice,
                 startingID: nextSegmentID
             )
             nextSegmentID += subCues.count
@@ -160,7 +122,7 @@ public final class Qwen3ASREngine: @unchecked Sendable {
 
         let dominantLanguage = languageCounts.max(by: { $0.value < $1.value })?.key
         let elapsed = CFAbsoluteTimeGetCurrent() - startClock
-        progress?(1.0, String(format: "Transcribed %d segments in %.1fs (%.1fx RT)", allSegments.count, elapsed, totalDuration / max(0.1, elapsed)))
+        progress?(1.0, String(format: "Transcribed %d segments on ANE in %.1fs (%.1fx RT)", allSegments.count, elapsed, totalDuration / max(0.1, elapsed)))
 
         return TranscriptResult(
             videoPath: videoURL.path,
@@ -168,102 +130,16 @@ public final class Qwen3ASREngine: @unchecked Sendable {
             language: dominantLanguage,
             segments: allSegments,
             modelID: spec.id,
-            backend: .gpu,
+            backend: .ane,
             elapsedSeconds: elapsed
         )
     }
 
-    // MARK: - Single-Window LiteRT-LM Inference
+    // MARK: - Output Parsing
 
     internal struct ChunkOutput: Sendable {
         let language: String?
         let text: String
-    }
-
-    private func transcribeWAV(at wavPath: String, maxOutputTokens: Int = 512) async throws -> ChunkOutput {
-        try await Task.detached(priority: .userInitiated) { [self] in
-            try self.transcribeWAVSync(at: wavPath, maxOutputTokens: maxOutputTokens)
-        }.value
-    }
-
-    private func transcribeWAVSync(at wavPath: String, maxOutputTokens: Int) throws -> ChunkOutput {
-        lock.lock()
-        defer { lock.unlock() }
-
-        guard let engine = engineHandle else {
-            throw Qwen3ASRError.runtimeError("Qwen3-ASR engine is not loaded.")
-        }
-
-        var sessionConfig: OpaquePointer?
-        try Self.check(litert_lm_session_config_create(&sessionConfig), "litert_lm_session_config_create")
-        guard let sessionConfig else { throw Qwen3ASRError.runtimeError("Null session config.") }
-        defer { litert_lm_session_config_delete(sessionConfig) }
-
-        var samplerParams: OpaquePointer?
-        if litert_lm_sampler_params_create(kLiteRtLmSamplerTypeTopK, &samplerParams) == kLiteRtLmStatusOk,
-           let samplerParams {
-            defer { litert_lm_sampler_params_delete(samplerParams) }
-            _ = litert_lm_sampler_params_set_top_k(samplerParams, 1)
-            _ = litert_lm_sampler_params_set_temperature(samplerParams, 0.0)
-            _ = litert_lm_sampler_params_set_seed(samplerParams, 42)
-            _ = litert_lm_session_config_set_sampler_params(sessionConfig, samplerParams)
-        }
-
-        var convConfig: OpaquePointer?
-        try Self.check(litert_lm_conversation_config_create(&convConfig), "litert_lm_conversation_config_create")
-        guard let convConfig else { throw Qwen3ASRError.runtimeError("Null conversation config.") }
-        defer { litert_lm_conversation_config_delete(convConfig) }
-
-        try Self.check(
-            litert_lm_conversation_config_set_session_config(convConfig, sessionConfig),
-            "litert_lm_conversation_config_set_session_config"
-        )
-
-        var conversation: OpaquePointer?
-        try Self.check(
-            litert_lm_conversation_create(engine, convConfig, &conversation),
-            "litert_lm_conversation_create"
-        )
-        guard let conversation else { throw Qwen3ASRError.runtimeError("Null conversation.") }
-        defer { litert_lm_conversation_delete(conversation) }
-
-        var optionalArgs: OpaquePointer?
-        try Self.check(
-            litert_lm_conversation_optional_args_create(&optionalArgs),
-            "litert_lm_conversation_optional_args_create"
-        )
-        guard let optionalArgs else { throw Qwen3ASRError.runtimeError("Null optional args.") }
-        defer { litert_lm_conversation_optional_args_delete(optionalArgs) }
-        _ = litert_lm_conversation_optional_args_set_max_output_tokens(optionalArgs, Int32(maxOutputTokens))
-
-        let payload: [String: Any] = [
-            "role": "user",
-            "content": [
-                ["type": "audio", "path": wavPath]
-            ]
-        ]
-        let payloadData = try JSONSerialization.data(withJSONObject: payload)
-        guard let payloadJSON = String(data: payloadData, encoding: .utf8) else {
-            throw Qwen3ASRError.runtimeError("Failed to encode audio payload JSON.")
-        }
-
-        var responsePtr: OpaquePointer?
-        try Self.check(
-            litert_lm_conversation_send_message(conversation, payloadJSON, nil, optionalArgs, &responsePtr),
-            "litert_lm_conversation_send_message(audio)"
-        )
-        guard let responsePtr else { throw Qwen3ASRError.runtimeError("Null response.") }
-        defer { litert_lm_json_response_delete(responsePtr) }
-
-        var responseCStr: UnsafePointer<CChar>?
-        try Self.check(
-            litert_lm_json_response_get_string(responsePtr, &responseCStr),
-            "litert_lm_json_response_get_string"
-        )
-        guard let responseCStr else { throw Qwen3ASRError.runtimeError("Null response string.") }
-
-        let rawText = Self.extractAssistantText(fromResponseJSON: String(cString: responseCStr))
-        return Self.parseQwen3ASROutput(rawText)
     }
 
     internal static func parseQwen3ASROutput(_ raw: String) -> ChunkOutput {
@@ -290,19 +166,6 @@ public final class Qwen3ASREngine: @unchecked Sendable {
         return ChunkOutput(language: language, text: transcript)
     }
 
-    private static func extractAssistantText(fromResponseJSON rawJSON: String) -> String {
-        guard let data = rawJSON.data(using: .utf8),
-              let dict = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-            return rawJSON
-        }
-        if let str = dict["content"] as? String { return str }
-        if let items = dict["content"] as? [[String: Any]] {
-            let texts = items.compactMap { ($0["type"] as? String) == "text" ? ($0["text"] as? String) : nil }
-            if !texts.isEmpty { return texts.joined() }
-        }
-        return rawJSON
-    }
-
     // MARK: - Sentence Splitting & Energy-Guided Word Timing Alignment
 
     /// Splits a transcribed window into natural sentence-level segments and aligns
@@ -315,7 +178,6 @@ public final class Qwen3ASREngine: @unchecked Sendable {
         windowSamples: ArraySlice<Float>,
         startingID: Int
     ) -> [TranscriptSegment] {
-        // Trim leading/trailing silence inside the VAD window using energy bounds
         let (speechStartOffset, speechEndOffset) = AudioVADChunker.tightSpeechBounds(
             samples: windowSamples,
             sampleRate: 16_000
@@ -326,13 +188,10 @@ public final class Qwen3ASREngine: @unchecked Sendable {
         let sentences = splitSentences(text)
         guard !sentences.isEmpty else { return [] }
 
-        // Weight each sentence by spoken length so timing follows actual speech duration
         let weights = sentences.map { Double(max(4, $0.count)) }
         let totalWeight = max(1.0, weights.reduce(0, +))
         let totalActiveDur = activeEnd - activeStart
 
-        // Build cumulative speech-energy CDF across [speechStartOffset, speechEndOffset]
-        // so phrase boundaries snap closer to actual voice pauses!
         let energyCDF = AudioVADChunker.speechEnergyCDF(
             samples: windowSamples,
             sampleRate: 16_000,
@@ -368,7 +227,6 @@ public final class Qwen3ASREngine: @unchecked Sendable {
     private static func mapFraction(_ frac: Double, throughCDF cdf: [Double], duration: TimeInterval) -> TimeInterval {
         let clamped = max(0.0, min(1.0, frac))
         guard cdf.count >= 2 else { return clamped * duration }
-        // Blend 65% energy-CDF + 35% linear to prevent over-warping on loud spikes
         var idx = 0
         while idx < cdf.count - 1 && cdf[idx] < clamped {
             idx += 1
@@ -398,7 +256,6 @@ public final class Qwen3ASREngine: @unchecked Sendable {
             result.append(rem)
         }
 
-        // Merge tiny fragments (< 12 chars) with their neighbor unless single sentence
         if result.count <= 1 { return result }
         var merged: [String] = []
         for piece in result {
@@ -409,13 +266,6 @@ public final class Qwen3ASREngine: @unchecked Sendable {
             }
         }
         return merged
-    }
-
-    private static func check(_ status: LiteRtLmStatusCode, _ op: String) throws {
-        guard status == kLiteRtLmStatusOk else {
-            let detail = litert_lm_get_last_error_message().map { String(cString: $0) } ?? "status \(status.rawValue)"
-            throw Qwen3ASRError.runtimeError("\(op) failed: \(detail)")
-        }
     }
 }
 
@@ -432,7 +282,7 @@ public enum AudioVADChunker {
         }
     }
 
-    /// Segments audio into speech-aligned windows (target 8-18s, hard cap 26s for Qwen3-ASR 30s limit).
+    /// Segments audio into speech-aligned windows (target 14s, hard cap 26s for Qwen3-ASR 1024-token context).
     public static func chunkSpeechWindows(
         samples: [Float],
         sampleRate: Int = 16_000,
@@ -445,7 +295,6 @@ public enum AudioVADChunker {
             return [SpeechWindow(start: 0, end: totalDuration)]
         }
 
-        // Compute 50ms RMS energy frames
         let frameSize = sampleRate / 20 // 800 samples = 50ms
         let frameCount = max(1, samples.count / frameSize)
         var rms = [Float](repeating: 0, count: frameCount)
@@ -472,13 +321,11 @@ public enum AudioVADChunker {
         let maxFrames = Int(maxDuration * 20.0)
 
         while cursorFrame < frameCount {
-            // Skip leading prolonged silence (> 1.5s)
             var speechStart = cursorFrame
             while speechStart < frameCount && rms[speechStart] < silenceThresh {
                 speechStart += 1
             }
             if speechStart >= frameCount { break }
-            // Keep 150ms lead-in padding
             speechStart = max(cursorFrame, speechStart - 3)
 
             let remaining = frameCount - speechStart
@@ -490,14 +337,12 @@ public enum AudioVADChunker {
                 break
             }
 
-            // Search for lowest-energy pause between [minFrames, maxFrames], preferring close to targetFrames
             let searchStart = speechStart + minFrames
             let searchEnd = min(frameCount - 1, speechStart + maxFrames)
             var bestCut = speechStart + targetFrames
             var bestScore = Float.greatestFiniteMagnitude
 
             for f in searchStart...searchEnd {
-                // Local 250ms average RMS around candidate cut
                 let lo = max(0, f - 2)
                 let hi = min(frameCount - 1, f + 2)
                 var avgEnergy: Float = 0
@@ -588,7 +433,6 @@ public enum AudioVADChunker {
                 let v = Double(samples[i])
                 sum += v * v
             }
-            // Add tiny floor so silence still advances smoothly
             energies[b] = sqrt(sum / Double(max(1, s1 - s0))) + 0.008
         }
 

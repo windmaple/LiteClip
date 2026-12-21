@@ -1,26 +1,26 @@
 import Foundation
 
-public enum SmartClipModelRole: String, Codable, Sendable {
+public enum LiteClipModelRole: String, Codable, Sendable {
     case llm = "LLM (Viral Clip Selection)"
-    case vision = "Vision (Active Speaker Reframe)"
     case asr = "ASR (Speech Transcription)"
+    case vision = "Vision (Active Speaker Reframe)"
 }
 
 public enum ModelCacheLocation: Equatable, Sendable {
     case notDownloaded
-    case smartClipOwned(url: URL, modelBytes: Int64, cacheBytes: Int64)
+    case liteClipOwned(url: URL, modelBytes: Int64, cacheBytes: Int64)
     case sharedExternal(url: URL, modelBytes: Int64, cacheBytes: Int64, sourceApp: String)
 
     public var isAvailable: Bool {
         switch self {
         case .notDownloaded: return false
-        case .smartClipOwned, .sharedExternal: return true
+        case .liteClipOwned, .sharedExternal: return true
         }
     }
 
-    public var isRemovableBySmartClip: Bool {
+    public var isRemovableByLiteClip: Bool {
         switch self {
-        case .smartClipOwned: return true
+        case .liteClipOwned: return true
         case .sharedExternal(_, _, let cacheBytes, _): return cacheBytes > 0
         case .notDownloaded: return false
         }
@@ -29,29 +29,54 @@ public enum ModelCacheLocation: Equatable, Sendable {
     public var fileURL: URL? {
         switch self {
         case .notDownloaded: return nil
-        case .smartClipOwned(let url, _, _), .sharedExternal(let url, _, _, _): return url
+        case .liteClipOwned(let url, _, _), .sharedExternal(let url, _, _, _): return url
         }
     }
 
-    public var smartClipOwnedBytes: Int64 {
+    public var liteClipOwnedBytes: Int64 {
         switch self {
-        case .smartClipOwned(_, let m, let c): return m + c
+        case .liteClipOwned(_, let m, let c): return m + c
         case .sharedExternal(_, _, let c, _): return c
         case .notDownloaded: return 0
         }
     }
 }
 
-public struct SmartClipModelSpec: Identifiable, Hashable, Sendable {
+public struct LiteClipModelSpec: Identifiable, Hashable, Sendable {
     public let id: String
     public let displayName: String
-    public let role: SmartClipModelRole
+    public let role: LiteClipModelRole
     public let repoID: String
     public let fileName: String
+    public let isDirectoryBundle: Bool
     public let preferredBackend: HardwareBackend
     public let estimatedBytes: Int64
     public let minimumMacOSMajor: Int
     public let notes: String
+
+    public init(
+        id: String,
+        displayName: String,
+        role: LiteClipModelRole,
+        repoID: String,
+        fileName: String,
+        isDirectoryBundle: Bool = false,
+        preferredBackend: HardwareBackend,
+        estimatedBytes: Int64,
+        minimumMacOSMajor: Int,
+        notes: String
+    ) {
+        self.id = id
+        self.displayName = displayName
+        self.role = role
+        self.repoID = repoID
+        self.fileName = fileName
+        self.isDirectoryBundle = isDirectoryBundle
+        self.preferredBackend = preferredBackend
+        self.estimatedBytes = estimatedBytes
+        self.minimumMacOSMajor = minimumMacOSMajor
+        self.notes = notes
+    }
 
     public var downloadURL: URL {
         URL(string: "https://huggingface.co/\(repoID)/resolve/main/\(fileName)")!
@@ -61,45 +86,9 @@ public struct SmartClipModelSpec: Identifiable, Hashable, Sendable {
         ByteCountFormatter.string(fromByteCount: estimatedBytes, countStyle: .file)
     }
 
-    // MARK: - LLMs (ANE prioritized, GPU for large MoE / fallback)
+    // MARK: - LLM (Gemma 4 26B-A4B on Metal GPU)
 
-    public static let gemma4E2BANE4k = SmartClipModelSpec(
-        id: "gemma4-e2b-ane-4k",
-        displayName: "Gemma 4 E2B (ANE 4K)",
-        role: .llm,
-        repoID: "litert-community/gemma-4-E2B-it-litert-lm",
-        fileName: "gemma-4-E2B-it_coreai_4k.litertlm",
-        preferredBackend: .ane,
-        estimatedBytes: 3_193_123_456,
-        minimumMacOSMajor: 27,
-        notes: "Apple Neural Engine via Core AI + MTP speculative decoding"
-    )
-
-    public static let gemma4E2BANE32k = SmartClipModelSpec(
-        id: "gemma4-e2b-ane-32k",
-        displayName: "Gemma 4 E2B (ANE 32K)",
-        role: .llm,
-        repoID: "litert-community/gemma-4-E2B-it-litert-lm",
-        fileName: "gemma-4-E2B-it_coreai_4k_32k.litertlm",
-        preferredBackend: .ane,
-        estimatedBytes: 3_199_620_000,
-        minimumMacOSMajor: 27,
-        notes: "Apple Neural Engine via Core AI with 4K-32K context buckets for long videos"
-    )
-
-    public static let gemma4E2BGPU = SmartClipModelSpec(
-        id: "gemma4-e2b-gpu",
-        displayName: "Gemma 4 E2B (Metal GPU)",
-        role: .llm,
-        repoID: "litert-community/gemma-4-E2B-it-litert-lm",
-        fileName: "gemma-4-E2B-it-gpu.litertlm",
-        preferredBackend: .gpu,
-        estimatedBytes: 2_386_870_000,
-        minimumMacOSMajor: 15,
-        notes: "Metal GPU fallback when Apple Core AI ANE is unavailable"
-    )
-
-    public static let gemma4_26B_A4B_GPU = SmartClipModelSpec(
+    public static let gemma4_26B_A4B_GPU = LiteClipModelSpec(
         id: "gemma4-26b-a4b-gpu",
         displayName: "Gemma 4 26B-A4B (Metal GPU)",
         role: .llm,
@@ -108,48 +97,27 @@ public struct SmartClipModelSpec: Identifiable, Hashable, Sendable {
         preferredBackend: .gpu,
         estimatedBytes: 16_655_429_236,
         minimumMacOSMajor: 15,
-        notes: "Gemma 4 26B MoE (4B active) on Metal GPU with MTP speculative decoding & up to 256K context (24GB+ Mac)"
+        notes: "Gemma 4 26B MoE (4B active) on Metal GPU with MTP speculative decoding & up to 256K context"
     )
 
-    public static let qwen4_35B_A3B_Q2_GPU = SmartClipModelSpec(
-        id: "qwen4-35b-a3b-q2-gpu",
-        displayName: "Qwen4 35B-A3B Q2 (Metal GPU)",
-        role: .llm,
-        repoID: "litert-community/Qwen4-35B-A3B",
-        fileName: "qwen4-35b-a3b-q2.litertlm",
-        preferredBackend: .gpu,
-        estimatedBytes: 21_993_537_536,
-        minimumMacOSMajor: 15,
-        notes: "Compact Q2 (~10 GiB GPU VRAM, demand-paged PLE) for 16GB+ Apple Silicon Macs"
+    // MARK: - ASR (Qwen3-ASR 0.6B on Apple Neural Engine via Core AI)
+
+    public static let qwen3ASR06BANE = LiteClipModelSpec(
+        id: "qwen3-asr-0.6b-ane",
+        displayName: "Qwen3-ASR 0.6B (ANE)",
+        role: .asr,
+        repoID: Qwen3CoreAIModelLayout.repoID,
+        fileName: "v1/qwen3-asr-0.6b",
+        isDirectoryBundle: true,
+        preferredBackend: .ane,
+        estimatedBytes: Qwen3CoreAIModelLayout.totalEstimatedBytes,
+        minimumMacOSMajor: 27,
+        notes: "Apple Neural Engine via macOS 27 Core AI (~20x real-time multilingual speech-to-text)"
     )
 
-    public static let qwen4_35B_A3B_Q3_GPU = SmartClipModelSpec(
-        id: "qwen4-35b-a3b-q3-gpu",
-        displayName: "Qwen4 35B-A3B Q3 (Metal GPU)",
-        role: .llm,
-        repoID: "litert-community/Qwen4-35B-A3B",
-        fileName: "qwen4-35b-a3b-q3.litertlm",
-        preferredBackend: .gpu,
-        estimatedBytes: 26_758_283_264,
-        minimumMacOSMajor: 15,
-        notes: "Balanced Q3 (~14.1 GiB GPU VRAM) with long context for 24GB+ Apple Silicon Macs"
-    )
+    // MARK: - Vision (RF-DETR Nano 320 on ANE with Metal GPU fallback)
 
-    public static let qwen4_35B_A3B_Q4_GPU = SmartClipModelSpec(
-        id: "qwen4-35b-a3b-q4-gpu",
-        displayName: "Qwen4 35B-A3B Q4 (Metal GPU)",
-        role: .llm,
-        repoID: "litert-community/Qwen4-35B-A3B",
-        fileName: "qwen4-35b-a3b.litertlm",
-        preferredBackend: .gpu,
-        estimatedBytes: 29_401_530_368,
-        minimumMacOSMajor: 15,
-        notes: "Highest-quality Q4 (~16.9 GiB GPU VRAM) with long context for 32GB+ Apple Silicon Macs"
-    )
-
-    // MARK: - Vision (ANE prioritized)
-
-    public static let rfdetrNanoANE = SmartClipModelSpec(
+    public static let rfdetrNanoANE = LiteClipModelSpec(
         id: "rfdetr-nano-ane",
         displayName: "RF-DETR Nano 320 (ANE)",
         role: .vision,
@@ -161,7 +129,7 @@ public struct SmartClipModelSpec: Identifiable, Hashable, Sendable {
         notes: "100% single-partition ANE person detector for 9:16 active speaker reframing"
     )
 
-    public static let rfdetrNanoGPU = SmartClipModelSpec(
+    public static let rfdetrNanoGPU = LiteClipModelSpec(
         id: "rfdetr-nano-gpu",
         displayName: "RF-DETR Nano 320 (Metal GPU)",
         role: .vision,
@@ -173,46 +141,29 @@ public struct SmartClipModelSpec: Identifiable, Hashable, Sendable {
         notes: "Metal GPU fallback person detector for 9:16 active speaker reframing"
     )
 
-    // MARK: - ASR (Metal GPU - ANE N/A on litert-community)
-
-    public static let qwen3ASR17BGPU = SmartClipModelSpec(
-        id: "qwen3-asr-1.7b-gpu",
-        displayName: "Qwen3-ASR 1.7B (Metal GPU)",
-        role: .asr,
-        repoID: "litert-community/Qwen3-ASR-1.7B",
-        fileName: "Qwen3-ASR-1.7B.litertlm",
-        preferredBackend: .gpu,
-        estimatedBytes: 2_693_267_456,
-        minimumMacOSMajor: 15,
-        notes: "Multilingual ASR (30 languages) on Metal GPU via LiteRT-LM (ANE N/A)"
-    )
-
-    public static var defaultStack: [SmartClipModelSpec] {
+    public static var defaultStack: [LiteClipModelSpec] {
         let supportsANE = ModelRegistry.supportsAppleCoreAIANE
         return [
-            supportsANE ? .gemma4E2BANE4k : .gemma4E2BGPU,
-            supportsANE ? .rfdetrNanoANE : .rfdetrNanoGPU,
-            .qwen3ASR17BGPU
+            .gemma4_26B_A4B_GPU,
+            .qwen3ASR06BANE,
+            supportsANE ? .rfdetrNanoANE : .rfdetrNanoGPU
         ]
     }
 
-    public static let allSpecs: [SmartClipModelSpec] = [
-        .gemma4E2BANE4k,
-        .gemma4E2BANE32k,
-        .gemma4E2BGPU,
+    public static let allSpecs: [LiteClipModelSpec] = [
         .gemma4_26B_A4B_GPU,
-        .qwen4_35B_A3B_Q2_GPU,
-        .qwen4_35B_A3B_Q3_GPU,
-        .qwen4_35B_A3B_Q4_GPU,
+        .qwen3ASR06BANE,
         .rfdetrNanoANE,
-        .rfdetrNanoGPU,
-        .qwen3ASR17BGPU
+        .rfdetrNanoGPU
     ]
 
-    public static func spec(withID rawID: String) -> SmartClipModelSpec? {
+    public static func spec(withID rawID: String) -> LiteClipModelSpec? {
         let key = rawID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         if let direct = allSpecs.first(where: { $0.id.lowercased() == key }) {
             return direct
+        }
+        if key == "qwen3-asr" || key == "asr" || key == "qwen3-asr-0.6b" {
+            return .qwen3ASR06BANE
         }
         if let llm = ClipLLMOption.parseCLI(key) {
             return allSpecs.first(where: { $0.id == llm.rawValue })
@@ -223,13 +174,13 @@ public struct SmartClipModelSpec: Identifiable, Hashable, Sendable {
 
 public enum ModelRegistryError: LocalizedError {
     case downloadFailed(String)
-    case modelNotOwnedBySmartClip(String)
+    case modelNotOwnedByLiteClip(String)
 
     public var errorDescription: String? {
         switch self {
         case .downloadFailed(let detail):
             return "Model download failed: \(detail)"
-        case .modelNotOwnedBySmartClip(let detail):
+        case .modelNotOwnedByLiteClip(let detail):
             return detail
         }
     }
@@ -244,8 +195,8 @@ public final class ModelRegistry: @unchecked Sendable {
     public let dispatchDirURL: URL
     public let exportsDirURL: URL
 
-    /// Optional read-only shared cache directories (e.g. sibling WhisperSub app cache)
-    /// so identical `litert-community` weights are not downloaded twice on the same Mac.
+    /// Optional read-only shared cache directories so identical weights already downloaded
+    /// on this Mac are reused without duplicate downloads.
     private let sharedReadOnlySources: [(appName: String, modelsDir: URL)]
 
     public static var supportsAppleCoreAIANE: Bool {
@@ -255,19 +206,25 @@ public final class ModelRegistry: @unchecked Sendable {
     public init() {
         let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
             ?? FileManager.default.temporaryDirectory
-        self.rootURL = appSupport.appendingPathComponent("SmartClip", isDirectory: true)
+        self.rootURL = appSupport.appendingPathComponent("LiteClip", isDirectory: true)
         self.modelsDirURL = rootURL.appendingPathComponent("models", isDirectory: true)
         self.cacheDirURL = rootURL.appendingPathComponent("litert_cache", isDirectory: true)
         self.dispatchDirURL = rootURL.appendingPathComponent("litert_dispatch", isDirectory: true)
 
         let moviesDir = FileManager.default.urls(for: .moviesDirectory, in: .userDomainMask).first
             ?? FileManager.default.temporaryDirectory
-        self.exportsDirURL = moviesDir.appendingPathComponent("SmartClip", isDirectory: true)
+        self.exportsDirURL = moviesDir.appendingPathComponent("LiteClip", isDirectory: true)
 
         let whisperSubModels = appSupport
             .appendingPathComponent("WhisperSub", isDirectory: true)
             .appendingPathComponent("models", isDirectory: true)
-        self.sharedReadOnlySources = [("WhisperSub", whisperSubModels)]
+        let legacySmartClipModels = appSupport
+            .appendingPathComponent("SmartClip", isDirectory: true)
+            .appendingPathComponent("models", isDirectory: true)
+        self.sharedReadOnlySources = [
+            ("WhisperSub", whisperSubModels),
+            ("SmartClip", legacySmartClipModels)
+        ]
 
         try? FileManager.default.createDirectory(at: modelsDirURL, withIntermediateDirectories: true)
         try? FileManager.default.createDirectory(at: cacheDirURL, withIntermediateDirectories: true)
@@ -281,47 +238,60 @@ public final class ModelRegistry: @unchecked Sendable {
         return dir
     }
 
-    public func spec(for option: ClipLLMOption) -> SmartClipModelSpec {
+    public func spec(for option: ClipLLMOption) -> LiteClipModelSpec {
         switch option {
-        case .gemma4E2BANE4k:
-            return Self.supportsAppleCoreAIANE ? .gemma4E2BANE4k : .gemma4E2BGPU
-        case .gemma4E2BANE32k:
-            return Self.supportsAppleCoreAIANE ? .gemma4E2BANE32k : .gemma4E2BGPU
-        case .gemma4E2BGPU:
-            return .gemma4E2BGPU
         case .gemma4_26B_A4B_GPU:
             return .gemma4_26B_A4B_GPU
-        case .qwen4_35B_A3B_Q2_GPU:
-            return .qwen4_35B_A3B_Q2_GPU
-        case .qwen4_35B_A3B_Q3_GPU:
-            return .qwen4_35B_A3B_Q3_GPU
-        case .qwen4_35B_A3B_Q4_GPU:
-            return .qwen4_35B_A3B_Q4_GPU
         }
     }
 
-    public func preferredVisionSpec() -> SmartClipModelSpec {
+    public func preferredVisionSpec() -> LiteClipModelSpec {
         Self.supportsAppleCoreAIANE ? .rfdetrNanoANE : .rfdetrNanoGPU
     }
 
-    public func preferredASRSpec() -> SmartClipModelSpec {
-        .qwen3ASR17BGPU
+    public func preferredASRSpec() -> LiteClipModelSpec {
+        .qwen3ASR06BANE
     }
 
-    public func ownedModelFileURL(for spec: SmartClipModelSpec) -> URL {
-        modelsDirURL
-            .appendingPathComponent(spec.repoID, isDirectory: true)
-            .appendingPathComponent(spec.fileName, isDirectory: false)
+    public func ownedModelFileURL(for spec: LiteClipModelSpec) -> URL {
+        let repoDir = modelsDirURL.appendingPathComponent(spec.repoID, isDirectory: true)
+        if spec.isDirectoryBundle {
+            return repoDir
+        }
+        return repoDir.appendingPathComponent(spec.fileName, isDirectory: false)
     }
 
-    /// Inspects whether `spec` is cached in SmartClip's own storage, reused from a shared sibling app, or not downloaded.
-    public func cacheLocation(for spec: SmartClipModelSpec) -> ModelCacheLocation {
-        let minValidSize: Int64 = max(1_000_000, spec.estimatedBytes / 2)
+    /// Inspects whether `spec` is cached in LiteClip's own storage, reused from a shared local cache, or not downloaded.
+    public func cacheLocation(for spec: LiteClipModelSpec) -> ModelCacheLocation {
         let compiledCacheBytes = directorySizeBytes(cacheDirURL.appendingPathComponent(spec.id, isDirectory: true))
 
+        if spec.isDirectoryBundle {
+            let primaryDir = ownedModelFileURL(for: spec)
+            if isCompleteBundle(spec, at: primaryDir) {
+                return .liteClipOwned(
+                    url: primaryDir,
+                    modelBytes: directorySizeBytes(primaryDir),
+                    cacheBytes: compiledCacheBytes
+                )
+            }
+            for source in sharedReadOnlySources {
+                let candidateDir = source.modelsDir.appendingPathComponent(spec.repoID, isDirectory: true)
+                if isCompleteBundle(spec, at: candidateDir) {
+                    return .sharedExternal(
+                        url: candidateDir,
+                        modelBytes: directorySizeBytes(candidateDir),
+                        cacheBytes: compiledCacheBytes,
+                        sourceApp: source.appName
+                    )
+                }
+            }
+            return .notDownloaded
+        }
+
+        let minValidSize: Int64 = max(1_000_000, spec.estimatedBytes / 2)
         let primary = ownedModelFileURL(for: spec)
         if let sz = validFileSize(primary, minBytes: minValidSize) {
-            return .smartClipOwned(url: primary, modelBytes: sz, cacheBytes: compiledCacheBytes)
+            return .liteClipOwned(url: primary, modelBytes: sz, cacheBytes: compiledCacheBytes)
         }
 
         for source in sharedReadOnlySources {
@@ -335,45 +305,48 @@ public final class ModelRegistry: @unchecked Sendable {
         return .notDownloaded
     }
 
-    /// Returns an existing local file URL for `spec` if already downloaded in SmartClip's cache
-    /// or in a shared local `litert-community` cache.
-    public func localModelURL(for spec: SmartClipModelSpec) -> URL? {
+    /// Returns an existing local URL (file or bundle folder) for `spec` if already cached locally.
+    public func localModelURL(for spec: LiteClipModelSpec) -> URL? {
         cacheLocation(for: spec).fileURL
     }
 
-    public func isDownloaded(_ spec: SmartClipModelSpec) -> Bool {
+    public func isDownloaded(_ spec: LiteClipModelSpec) -> Bool {
         cacheLocation(for: spec).isAvailable
     }
 
-    /// Removes a downloaded model file owned by SmartClip along with its compiled LiteRT cache (and any sidecar `.xnnpack_cache` files).
-    /// Returns the total bytes freed. Does NOT delete files owned by external sibling apps.
+    /// Removes a downloaded model owned by LiteClip along with its compiled LiteRT cache.
+    /// Returns the total bytes freed. Does NOT delete files owned by external apps.
     @discardableResult
-    public func removeModel(_ spec: SmartClipModelSpec) throws -> Int64 {
+    public func removeModel(_ spec: LiteClipModelSpec) throws -> Int64 {
         let fm = FileManager.default
         var freedBytes: Int64 = 0
 
-        let ownedFile = ownedModelFileURL(for: spec)
-        let repoFolder = ownedFile.deletingLastPathComponent()
-
-        if fm.fileExists(atPath: ownedFile.path) {
-            freedBytes += fileSizeBytes(ownedFile)
-            try fm.removeItem(at: ownedFile)
-            // Also clean up any LiteRT sidecar cache files next to the model (e.g. `*.xnnpack_cache`)
-            if let siblings = try? fm.contentsOfDirectory(at: repoFolder, includingPropertiesForKeys: nil) {
-                for item in siblings where item.lastPathComponent.hasPrefix(spec.fileName) {
-                    freedBytes += fileSizeBytes(item)
-                    try? fm.removeItem(at: item)
+        let ownedPath = ownedModelFileURL(for: spec)
+        if fm.fileExists(atPath: ownedPath.path) {
+            if spec.isDirectoryBundle {
+                freedBytes += directorySizeBytes(ownedPath)
+                try fm.removeItem(at: ownedPath)
+                pruneEmptyDirectories(startingAt: ownedPath.deletingLastPathComponent(), stoppingAt: modelsDirURL)
+            } else {
+                let repoFolder = ownedPath.deletingLastPathComponent()
+                freedBytes += fileSizeBytes(ownedPath)
+                try fm.removeItem(at: ownedPath)
+                // Clean up any LiteRT sidecar cache files next to the model (e.g. `*.xnnpack_cache`)
+                if let siblings = try? fm.contentsOfDirectory(at: repoFolder, includingPropertiesForKeys: nil) {
+                    for item in siblings where item.lastPathComponent.hasPrefix(spec.fileName) {
+                        freedBytes += fileSizeBytes(item)
+                        try? fm.removeItem(at: item)
+                    }
                 }
+                pruneEmptyDirectories(startingAt: repoFolder, stoppingAt: modelsDirURL)
             }
-            pruneEmptyDirectories(startingAt: repoFolder, stoppingAt: modelsDirURL)
         }
 
-        // Remove SmartClip's compiled LiteRT cache for this model ID
         freedBytes += clearCompiledCache(for: spec.id)
 
         if freedBytes == 0 {
             if case .sharedExternal(_, _, _, let sourceApp) = cacheLocation(for: spec) {
-                throw ModelRegistryError.modelNotOwnedBySmartClip(
+                throw ModelRegistryError.modelNotOwnedByLiteClip(
                     "\(spec.displayName) is shared read-only from \(sourceApp) and was not deleted so \(sourceApp) stays intact."
                 )
             }
@@ -392,14 +365,14 @@ public final class ModelRegistry: @unchecked Sendable {
         return bytes
     }
 
-    /// Removes all downloaded models and compiled caches owned by SmartClip.
+    /// Removes all downloaded models and compiled caches owned by LiteClip.
     @discardableResult
     public func removeAllOwnedModels() throws -> Int64 {
         var totalFreed: Int64 = 0
-        for spec in SmartClipModelSpec.allSpecs {
+        for spec in LiteClipModelSpec.allSpecs {
             let loc = cacheLocation(for: spec)
             switch loc {
-            case .smartClipOwned:
+            case .liteClipOwned:
                 totalFreed += (try? removeModel(spec)) ?? 0
             case .sharedExternal(_, _, let cacheBytes, _) where cacheBytes > 0:
                 totalFreed += clearCompiledCache(for: spec.id)
@@ -410,9 +383,17 @@ public final class ModelRegistry: @unchecked Sendable {
         return totalFreed
     }
 
-    /// Total bytes currently used on disk by SmartClip-owned model weights and compiled LiteRT caches.
+    /// Total bytes currently used on disk by LiteClip-owned model weights and compiled caches.
     public func totalOwnedStorageBytes() -> Int64 {
         directorySizeBytes(modelsDirURL) + directorySizeBytes(cacheDirURL)
+    }
+
+    private func isCompleteBundle(_ spec: LiteClipModelSpec, at dir: URL) -> Bool {
+        if spec.id == LiteClipModelSpec.qwen3ASR06BANE.id {
+            return Qwen3CoreAIModelLayout.isComplete(in: dir)
+        }
+        var isDir: ObjCBool = false
+        return FileManager.default.fileExists(atPath: dir.path, isDirectory: &isDir) && isDir.boolValue
     }
 
     private func validFileSize(_ url: URL, minBytes: Int64) -> Int64? {
@@ -467,9 +448,9 @@ public final class ModelRegistry: @unchecked Sendable {
         }
     }
 
-    /// Ensures the model exists locally, downloading from Hugging Face `litert-community` if needed.
+    /// Ensures the model exists locally, downloading from Hugging Face if needed.
     public func ensureModel(
-        _ spec: SmartClipModelSpec,
+        _ spec: LiteClipModelSpec,
         progress: (@Sendable (Double, String) -> Void)? = nil
     ) async throws -> URL {
         if let existing = localModelURL(for: spec) {
@@ -477,18 +458,91 @@ public final class ModelRegistry: @unchecked Sendable {
             return existing
         }
 
+        if spec.isDirectoryBundle && spec.id == LiteClipModelSpec.qwen3ASR06BANE.id {
+            return try await downloadQwen3CoreAIBundle(spec: spec, progress: progress)
+        }
+
         let destFolder = modelsDirURL.appendingPathComponent(spec.repoID, isDirectory: true)
         try FileManager.default.createDirectory(at: destFolder, withIntermediateDirectories: true)
         let destinationURL = destFolder.appendingPathComponent(spec.fileName, isDirectory: false)
 
         progress?(0.0, "Downloading \(spec.displayName) (\(spec.formattedSize))...")
+        try await downloadSingleFile(
+            from: spec.downloadURL,
+            to: destinationURL,
+            expectedBytes: spec.estimatedBytes,
+            displayName: spec.displayName,
+            progress: progress
+        )
+        progress?(1.0, "Downloaded \(spec.displayName)")
+        return destinationURL
+    }
 
-        let delegate = ModelFileDownloadDelegate(expectedBytes: spec.estimatedBytes) { written, total in
-            let denom = total > 0 ? Double(total) : Double(max(1, spec.estimatedBytes))
+    private func downloadQwen3CoreAIBundle(
+        spec: LiteClipModelSpec,
+        progress: (@Sendable (Double, String) -> Void)?
+    ) async throws -> URL {
+        let fm = FileManager.default
+        let destFolder = ownedModelFileURL(for: spec)
+        try fm.createDirectory(at: destFolder, withIntermediateDirectories: true)
+
+        let totalExpected = Double(max(1, Qwen3CoreAIModelLayout.totalEstimatedBytes))
+        var completedBytes: Int64 = 0
+
+        progress?(0.0, "Downloading \(spec.displayName) (\(spec.formattedSize))...")
+
+        for item in Qwen3CoreAIModelLayout.manifestFiles {
+            try Task.checkCancellation()
+            let destURL = destFolder.appendingPathComponent(item.relativePath)
+            if let attrs = try? fm.attributesOfItem(atPath: destURL.path),
+               let size = attrs[.size] as? NSNumber,
+               size.int64Value >= max(1, item.estimatedBytes - 64) {
+                completedBytes += item.estimatedBytes
+                let frac = min(0.99, Double(completedBytes) / totalExpected)
+                progress?(frac, "Downloading \(spec.displayName)...")
+                continue
+            }
+
+            try fm.createDirectory(at: destURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+            guard let remoteURL = URL(string: "\(Qwen3CoreAIModelLayout.baseHFPath)/\(item.relativePath)") else {
+                throw ModelRegistryError.downloadFailed("Invalid download URL for \(item.relativePath)")
+            }
+
+            let baseDone = completedBytes
+            let fileEst = item.estimatedBytes
+            try await downloadSingleFile(
+                from: remoteURL,
+                to: destURL,
+                expectedBytes: fileEst,
+                displayName: spec.displayName,
+                progress: { fileFrac, _ in
+                    let done = Double(baseDone) + fileFrac * Double(fileEst)
+                    let overall = max(0.0, min(0.99, done / totalExpected))
+                    let doneMB = done / (1024.0 * 1024.0)
+                    let totalMB = totalExpected / (1024.0 * 1024.0)
+                    progress?(overall, String(format: "Downloading %@ (%.0f / %.0f MB)", spec.displayName, doneMB, totalMB))
+                }
+            )
+            completedBytes += item.estimatedBytes
+        }
+
+        progress?(1.0, "Downloaded \(spec.displayName)")
+        return destFolder
+    }
+
+    private func downloadSingleFile(
+        from remoteURL: URL,
+        to destinationURL: URL,
+        expectedBytes: Int64,
+        displayName: String,
+        progress: (@Sendable (Double, String) -> Void)?
+    ) async throws {
+        let delegate = ModelFileDownloadDelegate(expectedBytes: expectedBytes) { written, total in
+            let denom = total > 0 ? Double(total) : Double(max(1, expectedBytes))
             let frac = max(0.0, min(1.0, Double(written) / denom))
             let writtenMB = Double(written) / (1024.0 * 1024.0)
             let totalMB = denom / (1024.0 * 1024.0)
-            progress?(frac, String(format: "Downloading %@ (%.0f / %.0f MB)", spec.displayName, writtenMB, totalMB))
+            progress?(frac, String(format: "Downloading %@ (%.0f / %.0f MB)", displayName, writtenMB, totalMB))
         }
         let config = URLSessionConfiguration.default
         config.timeoutIntervalForRequest = 120
@@ -496,15 +550,13 @@ public final class ModelRegistry: @unchecked Sendable {
         let session = URLSession(configuration: config, delegate: delegate, delegateQueue: nil)
         defer { session.finishTasksAndInvalidate() }
 
-        let tempURL = try await delegate.download(using: session, from: spec.downloadURL)
+        let tempURL = try await delegate.download(using: session, from: remoteURL)
         defer { try? FileManager.default.removeItem(at: tempURL) }
 
         if FileManager.default.fileExists(atPath: destinationURL.path) {
             try FileManager.default.removeItem(at: destinationURL)
         }
         try FileManager.default.moveItem(at: tempURL, to: destinationURL)
-        progress?(1.0, "Downloaded \(spec.displayName)")
-        return destinationURL
     }
 }
 
@@ -561,7 +613,7 @@ private final class ModelFileDownloadDelegate: NSObject, URLSessionDownloadDeleg
         }
 
         let preserved = FileManager.default.temporaryDirectory
-            .appendingPathComponent("smartclip_dl_\(UUID().uuidString)")
+            .appendingPathComponent("liteclip_dl_\(UUID().uuidString)")
         do {
             try FileManager.default.moveItem(at: location, to: preserved)
             cont.resume(returning: preserved)

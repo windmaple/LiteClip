@@ -36,14 +36,16 @@ public final class LiteRTDispatchManager: @unchecked Sendable {
             return dispatchDir
         }
 
-        // Reuse verified local copy if already installed in sibling WhisperSub cache
+        // Reuse verified local copy if already installed in a sibling app cache
         if let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first {
-            let siblingURL = appSupport
-                .appendingPathComponent("WhisperSub/litert_dispatch/\(Self.dylibName)")
-            if let data = try? Data(contentsOf: siblingURL), Self.sha256Hex(data) == Self.expectedSHA256 {
-                try data.write(to: dylibURL, options: .atomic)
-                try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: dylibURL.path)
-                return dispatchDir
+            for siblingApp in ["WhisperSub", "SmartClip"] {
+                let siblingURL = appSupport
+                    .appendingPathComponent("\(siblingApp)/litert_dispatch/\(Self.dylibName)")
+                if let data = try? Data(contentsOf: siblingURL), Self.sha256Hex(data) == Self.expectedSHA256 {
+                    try data.write(to: dylibURL, options: .atomic)
+                    try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: dylibURL.path)
+                    return dispatchDir
+                }
             }
         }
 

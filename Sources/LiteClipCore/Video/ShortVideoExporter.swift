@@ -174,8 +174,8 @@ public enum ShortVideoExporter {
         progress?(0.02, "Rendering \(outWidth)x\(outHeight) short with \(style.displayName) subtitles...")
 
         try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
-            let videoQueue = DispatchQueue(label: "smartclip.export.video", qos: .userInitiated)
-            let audioQueue = DispatchQueue(label: "smartclip.export.audio", qos: .userInitiated)
+            let videoQueue = DispatchQueue(label: "liteclip.export.video", qos: .userInitiated)
+            let audioQueue = DispatchQueue(label: "liteclip.export.audio", qos: .userInitiated)
             let group = DispatchGroup()
             let errLock = NSLock()
             var capturedError: Error?

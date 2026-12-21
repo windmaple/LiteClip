@@ -1,9 +1,9 @@
-import SmartClipCore
+import LiteClipCore
 import SwiftUI
 import UniformTypeIdentifiers
 
 struct DropZoneView: View {
-    @ObservedObject var vm: SmartClipViewModel
+    @ObservedObject var vm: LiteClipViewModel
     @State private var isTargeted = false
 
     var body: some View {
@@ -13,13 +13,13 @@ struct DropZoneView: View {
             // Hero Header
             VStack(spacing: 12) {
                 HStack(spacing: 12) {
-                    SmartClipLogoView(size: 52)
-                    Text("SmartClip")
+                    LiteClipLogoView(size: 52)
+                    Text("LiteClip")
                         .font(.system(size: 36, weight: .black, design: .rounded))
                         .foregroundColor(.white)
                 }
 
-                Text("Drop a long video. Automatically get viral 9:16 Shorts with dynamic subtitles — 100% on-device via LiteRT.")
+                Text("Drop a long video. Automatically get viral 9:16 Shorts with dynamic subtitles - 100% on-device via LiteRT.")
                     .font(.system(size: 14, weight: .medium))
                     .foregroundColor(.white.opacity(0.68))
                     .multilineTextAlignment(.center)
@@ -34,25 +34,23 @@ struct DropZoneView: View {
                         title: vm.config.llmModel.shortName,
                         subtitle: "Viral Clips",
                         backend: vm.config.llmModel.preferredBackend.badgeLabel,
-                        accent: vm.config.llmModel.preferredBackend == .ane
-                            ? Color(red: 0.24, green: 0.96, blue: 0.49)
-                            : Color(red: 0.68, green: 0.46, blue: 0.99)
+                        accent: Color(red: 0.68, green: 0.46, blue: 0.99)
                     )
                 }
                 .buttonStyle(.plain)
+                hardwarePill(
+                    icon: "waveform",
+                    title: "Qwen3-ASR 0.6B",
+                    subtitle: "Speech-to-Text",
+                    backend: "ANE",
+                    accent: Color(red: 0.24, green: 0.96, blue: 0.49)
+                )
                 hardwarePill(
                     icon: "viewfinder",
                     title: "RF-DETR Nano",
                     subtitle: "Auto-Reframe",
                     backend: ModelRegistry.supportsAppleCoreAIANE ? "ANE" : "Metal GPU",
                     accent: Color(red: 0.16, green: 0.80, blue: 0.98)
-                )
-                hardwarePill(
-                    icon: "waveform",
-                    title: "Qwen3-ASR 1.7B",
-                    subtitle: "Speech-to-Text",
-                    backend: "Metal GPU",
-                    accent: Color(red: 0.68, green: 0.46, blue: 0.99)
                 )
             }
 
@@ -126,7 +124,20 @@ struct DropZoneView: View {
                             }
                         }
                         .pickerStyle(.segmented)
-                        .frame(width: 130)
+                        .frame(width: 120)
+                    }
+
+                    HStack(spacing: 6) {
+                        Text("Length")
+                            .font(.caption.weight(.semibold))
+                            .foregroundColor(.white.opacity(0.65))
+                        Picker("", selection: $vm.config.lengthPreset) {
+                            ForEach(ClipLengthPreset.allCases) { preset in
+                                Text(preset.shortLabel).tag(preset)
+                            }
+                        }
+                        .pickerStyle(.segmented)
+                        .frame(width: 190)
                     }
 
                     HStack(spacing: 6) {
@@ -138,10 +149,10 @@ struct DropZoneView: View {
                                 Text(st.displayName).tag(st)
                             }
                         }
-                        .frame(width: 140)
+                        .frame(width: 132)
                     }
 
-                    Toggle("AI 9:16 Auto-Reframe", isOn: $vm.config.enableAutoReframe)
+                    Toggle("AI 9:16 Reframe", isOn: $vm.config.enableAutoReframe)
                         .toggleStyle(.switch)
                         .font(.caption.weight(.semibold))
                         .foregroundColor(.white.opacity(0.85))

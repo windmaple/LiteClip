@@ -25,12 +25,12 @@ public struct PipelineResult: Codable, Sendable {
     }
 }
 
-/// Orchestrates the complete on-device SmartClip pipeline using LiteRT:
-/// 1. Qwen3-ASR 1.7B (Metal GPU via LiteRT-LM) -> timed transcript + word alignment
-/// 2. Gemma 4 E2B (ANE via LiteRT-LM Core AI) -> viral clip discovery, scoring, hooks & highlight keywords
+/// Orchestrates the complete on-device LiteClip pipeline:
+/// 1. Qwen3-ASR 0.6B (ANE via Apple Core AI) -> timed transcript + word alignment
+/// 2. Gemma 4 26B-A4B (Metal GPU via LiteRT-LM) -> viral clip discovery, scoring, hooks & highlight keywords
 /// 3. RF-DETR Nano 320 (ANE via LiteRT C API Core AI) -> 9:16 active-speaker reframing trajectory
 /// 4. Hardware VideoToolbox + CoreImage -> finished 9:16 short videos with dynamic word-by-word subtitles
-public final class SmartClipPipeline: @unchecked Sendable {
+public final class LiteClipPipeline: @unchecked Sendable {
     public let asrEngine = Qwen3ASREngine()
     public let gemmaAnalyzer = Gemma4ClipAnalyzer()
     public let reframer = RFDETRReframer()
@@ -56,19 +56,19 @@ public final class SmartClipPipeline: @unchecked Sendable {
         let metadata = try await VideoInspector.inspect(url: videoURL)
         let playableURL = try await VideoInspector.ensurePlayableURL(for: videoURL)
 
-        // Stage 1: On-device ASR (Qwen3-ASR 1.7B on Metal GPU)
+        // Stage 1: On-device ASR (Qwen3-ASR 0.6B on ANE via Apple Core AI)
         let transcript = try await asrEngine.transcribeVideo(at: playableURL) { frac, msg in
             onProgress?(PipelineProgress(
                 stage: .transcribing,
                 fraction: 0.05 + frac * 0.35,
                 message: msg,
-                activeBackend: .gpu
+                activeBackend: .ane
             ))
         }
         // Release ASR weights before loading Gemma 4 + RF-DETR to keep unified memory low
         asrEngine.unload()
 
-        // Stage 2: On-device Viral Clip Selection (Gemma 4 / Qwen4 via LiteRT-LM)
+        // Stage 2: On-device Viral Clip Selection (Gemma 4 26B-A4B via LiteRT-LM on Metal GPU)
         let llmBackendHint = config.llmModel.preferredBackend
         let (discoveredClips, gemmaBackend, _) = try await gemmaAnalyzer.findViralClips(
             in: transcript,

@@ -1,5 +1,5 @@
-#ifndef SMARTCLIP_LITERT_C_BRIDGE_H_
-#define SMARTCLIP_LITERT_C_BRIDGE_H_
+#ifndef LITECLIP_LITERT_C_BRIDGE_H_
+#define LITECLIP_LITERT_C_BRIDGE_H_
 
 #include <stdbool.h>
 #include <stddef.h>
@@ -192,4 +192,4 @@ LiteRtStatus LiteRtUnlockTensorBuffer(LiteRtTensorBuffer buffer);
 }
 #endif
 
-#endif  // SMARTCLIP_LITERT_C_BRIDGE_H_
+#endif  // LITECLIP_LITERT_C_BRIDGE_H_

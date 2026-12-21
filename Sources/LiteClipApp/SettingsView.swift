@@ -1,11 +1,11 @@
-import SmartClipCore
+import LiteClipCore
 import SwiftUI
 
 struct SettingsView: View {
-    @ObservedObject var vm: SmartClipViewModel
+    @ObservedObject var vm: LiteClipViewModel
     @Environment(\.dismiss) private var dismiss
 
-    @State private var pendingRemovalSpec: SmartClipModelSpec?
+    @State private var pendingRemovalSpec: LiteClipModelSpec?
     @State private var confirmRemoveAll = false
 
     private var formattedTotalStorage: String {
@@ -16,10 +16,10 @@ struct SettingsView: View {
         VStack(alignment: .leading, spacing: 14) {
             HStack {
                 VStack(alignment: .leading, spacing: 3) {
-                    Text("On-Device LiteRT Models")
+                    Text("On-Device Models")
                         .font(.title3.bold())
                         .foregroundColor(.white)
-                    Text("Models from huggingface.co/litert-community. ANE is prioritized; GPU is used for large MoE models or when ANE is N/A.")
+                    Text("100% local on Apple Silicon: Gemma 4 26B-A4B (Metal GPU), Qwen3-ASR 0.6B (ANE), and RF-DETR Nano (ANE).")
                         .font(.caption)
                         .foregroundColor(.white.opacity(0.6))
                 }
@@ -28,12 +28,12 @@ struct SettingsView: View {
                     .keyboardShortcut(.cancelAction)
             }
 
-            // Active LLM Picker & Hardware Status
+            // Active LLM & Hardware Status
             HStack(spacing: 12) {
                 Label(
                     ModelRegistry.supportsAppleCoreAIANE
                         ? "Apple Core AI ANE: Available (macOS \(ProcessInfo.processInfo.operatingSystemVersion.majorVersion)+)"
-                        : "Apple Core AI ANE: Unavailable (Metal GPU fallback)",
+                        : "Apple Core AI ANE: Unavailable (macOS 27+ required for ANE)",
                     systemImage: ModelRegistry.supportsAppleCoreAIANE ? "checkmark.circle.fill" : "info.circle.fill"
                 )
                 .font(.caption.weight(.semibold))
@@ -41,12 +41,9 @@ struct SettingsView: View {
 
                 Spacer()
 
-                Picker("Clip LLM", selection: $vm.config.llmModel) {
-                    ForEach(ClipLLMOption.allCases) { opt in
-                        Text(opt.displayName).tag(opt)
-                    }
-                }
-                .frame(width: 280)
+                Text("Clip LLM: \(vm.config.llmModel.displayName)")
+                    .font(.caption.weight(.semibold))
+                    .foregroundColor(.white.opacity(0.85))
             }
             .padding(10)
             .background(Color.white.opacity(0.05))
@@ -54,7 +51,7 @@ struct SettingsView: View {
 
             // Local Storage Bar & Bulk Removal
             HStack(spacing: 10) {
-                Label("SmartClip local storage: \(formattedTotalStorage)", systemImage: "internaldrive")
+                Label("LiteClip local storage: \(formattedTotalStorage)", systemImage: "internaldrive")
                     .font(.caption.weight(.semibold))
                     .foregroundColor(.white.opacity(0.85))
                 Spacer()
@@ -112,14 +109,14 @@ struct SettingsView: View {
 
             ScrollView {
                 VStack(spacing: 10) {
-                    ForEach(SmartClipModelSpec.allSpecs) { spec in
+                    ForEach(LiteClipModelSpec.allSpecs) { spec in
                         modelRow(spec)
                     }
                 }
             }
         }
         .padding(20)
-        .frame(width: 720, height: 580)
+        .frame(width: 720, height: 520)
         .background(Color(red: 0.08, green: 0.09, blue: 0.12))
         .preferredColorScheme(.dark)
         .onAppear { vm.refreshModelCacheStatus() }
@@ -139,21 +136,21 @@ struct SettingsView: View {
                 pendingRemovalSpec = nil
             }
         } message: { spec in
-            let bytes = vm.modelCacheLocations[spec.id]?.smartClipOwnedBytes ?? spec.estimatedBytes
+            let bytes = vm.modelCacheLocations[spec.id]?.liteClipOwnedBytes ?? spec.estimatedBytes
             let sizeStr = ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
-            Text("This deletes the downloaded model weights and compiled LiteRT cache from SmartClip (\(sizeStr)). You can re-download it anytime.")
+            Text("This deletes the downloaded model weights and compiled cache from LiteClip (\(sizeStr)). You can re-download it anytime.")
         }
-        .alert("Remove all SmartClip downloaded models?", isPresented: $confirmRemoveAll) {
+        .alert("Remove all LiteClip downloaded models?", isPresented: $confirmRemoveAll) {
             Button("Remove All (\(formattedTotalStorage))", role: .destructive) {
                 vm.removeAllOwnedModels()
             }
             Button("Cancel", role: .cancel) {}
         } message: {
-            Text("Deletes all model weights and compiled LiteRT caches stored inside SmartClip's cache directory. Models shared from other apps (e.g. WhisperSub) will not be deleted.")
+            Text("Deletes all model weights and compiled caches stored inside LiteClip's cache directory. Models shared from other apps will not be deleted.")
         }
     }
 
-    private func modelRow(_ spec: SmartClipModelSpec) -> some View {
+    private func modelRow(_ spec: LiteClipModelSpec) -> some View {
         let loc = vm.modelCacheLocations[spec.id] ?? .notDownloaded
         let isSelectedLLM = (spec.id == vm.config.llmModel.rawValue)
         let accent: Color = spec.preferredBackend == .ane
@@ -208,9 +205,9 @@ struct SettingsView: View {
     }
 
     @ViewBuilder
-    private func actionControls(for spec: SmartClipModelSpec, location: ModelCacheLocation) -> some View {
+    private func actionControls(for spec: LiteClipModelSpec, location: ModelCacheLocation) -> some View {
         switch location {
-        case .smartClipOwned:
+        case .liteClipOwned:
             HStack(spacing: 8) {
                 Label("Cached", systemImage: "checkmark.circle.fill")
                     .font(.caption.weight(.bold))
@@ -253,7 +250,7 @@ struct SettingsView: View {
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.small)
-                .help("Reveal shared model file in Finder")
+                .help("Reveal shared model in Finder")
             }
 
         case .notDownloaded:
@@ -266,9 +263,9 @@ struct SettingsView: View {
         }
     }
 
-    private func displayedSize(for spec: SmartClipModelSpec, location: ModelCacheLocation) -> String {
+    private func displayedSize(for spec: LiteClipModelSpec, location: ModelCacheLocation) -> String {
         switch location {
-        case .smartClipOwned(_, let m, let c):
+        case .liteClipOwned(_, let m, let c):
             let total = m + c
             return ByteCountFormatter.string(fromByteCount: total, countStyle: .file)
         case .sharedExternal(_, let m, _, _):

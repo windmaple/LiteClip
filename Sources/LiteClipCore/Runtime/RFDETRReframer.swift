@@ -31,7 +31,7 @@ public final class RFDETRReframer: @unchecked Sendable {
     private var locationOutputIdx: Int = 0
     private var categoryOutputIdx: Int = 1
     private var scoreOutputIdx: Int = 2
-    private var activeSpec: SmartClipModelSpec?
+    private var activeSpec: LiteClipModelSpec?
     private var activeBackend: HardwareBackend = .ane
     private var isFullyAccelerated: Bool = false
     public var debugSignatureSummary: String = ""
@@ -67,7 +67,7 @@ public final class RFDETRReframer: @unchecked Sendable {
     /// Loads RF-DETR Nano prioritizing Apple Neural Engine (ANE), falling back to Metal GPU if needed.
     public func ensureLoaded(
         progress: (@Sendable (Double, String) -> Void)? = nil
-    ) async throws -> (spec: SmartClipModelSpec, backend: HardwareBackend, fullyAccelerated: Bool) {
+    ) async throws -> (spec: LiteClipModelSpec, backend: HardwareBackend, fullyAccelerated: Bool) {
         lock.lock()
         if compiledModel != nil, let spec = activeSpec {
             let b = activeBackend
@@ -79,7 +79,7 @@ public final class RFDETRReframer: @unchecked Sendable {
 
         if ModelRegistry.supportsAppleCoreAIANE {
             do {
-                let spec = SmartClipModelSpec.rfdetrNanoANE
+                let spec = LiteClipModelSpec.rfdetrNanoANE
                 let modelURL = try await ModelRegistry.shared.ensureModel(spec, progress: { frac, msg in
                     progress?(frac * 0.6, msg)
                 })
@@ -104,7 +104,7 @@ public final class RFDETRReframer: @unchecked Sendable {
             }
         }
 
-        let gpuSpec = SmartClipModelSpec.rfdetrNanoGPU
+        let gpuSpec = LiteClipModelSpec.rfdetrNanoGPU
         let gpuModelURL = try await ModelRegistry.shared.ensureModel(gpuSpec, progress: { frac, msg in
             progress?(0.5 + frac * 0.35, msg)
         })
@@ -123,7 +123,7 @@ public final class RFDETRReframer: @unchecked Sendable {
 
     private func loadModelSync(
         modelPath: String,
-        spec: SmartClipModelSpec,
+        spec: LiteClipModelSpec,
         backend: HardwareBackend,
         dispatchDirPath: String?
     ) throws -> Bool {
