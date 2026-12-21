@@ -565,7 +565,7 @@ struct ContentView: View {
                         Text("Pipeline Configuration")
                             .font(.headline)
                             .foregroundColor(.white)
-                        Stepper("Max Viral Clips: \(vm.config.maxClips)", value: $vm.config.maxClips, in: 1...8)
+                        Stepper("Max Viral Clips: \(vm.config.maxClips)", value: $vm.config.maxClips, in: 1...4)
                         Picker("Clip Length", selection: $vm.config.lengthPreset) {
                             ForEach(ClipLengthPreset.allCases) { preset in
                                 Text(preset.displayName).tag(preset)

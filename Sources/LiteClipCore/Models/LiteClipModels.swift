@@ -515,7 +515,7 @@ public struct PipelineConfig: Codable, Sendable {
         customFocusPrompt: String = "",
         exportAllImmediately: Bool = true
     ) {
-        self.maxClips = max(1, min(10, maxClips))
+        self.maxClips = max(1, min(4, maxClips))
         self.minClipSeconds = max(5, minClipSeconds)
         self.maxClipSeconds = max(self.minClipSeconds + 5, maxClipSeconds)
         self.subtitleStyle = subtitleStyle
