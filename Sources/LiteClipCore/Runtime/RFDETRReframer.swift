@@ -1,39 +1,26 @@
 import AVFoundation
-import CLiteRTBridge
 import CoreGraphics
 import CoreImage
 import CoreVideo
 import Foundation
+import MediaPipeTasksVision
 
 public enum RFDETRReframerError: LocalizedError {
     case runtimeError(String)
-    case imagePrepFailed
 
     public var errorDescription: String? {
         switch self {
-        case .runtimeError(let msg): return "RF-DETR LiteRT error: \(msg)"
-        case .imagePrepFailed: return "Failed to preprocess video frame for RF-DETR."
+        case .runtimeError(let msg): return "RF-DETR MediaPipe Vision error: \(msg)"
         }
     }
 }
 
 /// On-device active speaker / person tracking for 9:16 Auto-Reframing powered by
-/// `litert-community/MediaPipe-ObjectDetector-RFDETR-Nano` running natively on the
-/// Apple Neural Engine (ANE) via LiteRT C API + Apple Core AI (100% single-partition offload),
-/// with automatic Metal GPU fallback if ANE is unavailable.
+/// `litert-community/MediaPipe-ObjectDetector-RFDETR-Nano` via `MediaPipeTasksVision`
+/// (`ObjectDetector`), prioritizing Apple Neural Engine (ANE / `.npu`) with automatic Metal GPU fallback.
 public final class RFDETRReframer: @unchecked Sendable {
     private let lock = NSLock()
-    private var env: LiteRtEnvironment?
-    private var model: LiteRtModel?
-    private var compiledModel: LiteRtCompiledModel?
-    private var inputBuffers: [LiteRtTensorBuffer] = []
-    private var outputBuffers: [LiteRtTensorBuffer] = []
-    private var inputWidth: Int = 320
-    private var inputHeight: Int = 320
-    private var numQueries: Int = 100
-    private var locationOutputIdx: Int = 0
-    private var categoryOutputIdx: Int = 1
-    private var scoreOutputIdx: Int = 2
+    private var detector: ObjectDetector?
     private var activeSpec: LiteClipModelSpec?
     private var activeBackend: HardwareBackend = .ane
     private var isFullyAccelerated: Bool = false
@@ -46,60 +33,43 @@ public final class RFDETRReframer: @unchecked Sendable {
     }
 
     public func unload() {
-        lock.lock()
-        let inBufs = inputBuffers
-        let outBufs = outputBuffers
-        let cm = compiledModel
-        let m = model
-        let e = env
-        inputBuffers = []
-        outputBuffers = []
-        compiledModel = nil
-        model = nil
-        env = nil
-        activeSpec = nil
-        lock.unlock()
-
-        for b in inBufs { LiteRtDestroyTensorBuffer(b) }
-        for b in outBufs { LiteRtDestroyTensorBuffer(b) }
-        if let cm { LiteRtDestroyCompiledModel(cm) }
-        if let m { LiteRtDestroyModel(m) }
-        if let e { LiteRtDestroyEnvironment(e) }
+        lock.withLock {
+            detector = nil
+            activeSpec = nil
+            isFullyAccelerated = false
+        }
     }
 
-    /// Loads RF-DETR Nano prioritizing Apple Neural Engine (ANE), falling back to Metal GPU if needed.
+    /// Loads RF-DETR Nano via MediaPipe `ObjectDetector`, prioritizing Apple Neural Engine (ANE)
+    /// and falling back to Metal GPU if NPU is unavailable.
     public func ensureLoaded(
         progress: (@Sendable (Double, String) -> Void)? = nil
     ) async throws -> (spec: LiteClipModelSpec, backend: HardwareBackend, fullyAccelerated: Bool) {
         if let cached = lock.withLock({ () -> (LiteClipModelSpec, HardwareBackend, Bool)? in
-            guard compiledModel != nil, let spec = activeSpec else { return nil }
+            guard detector != nil, let spec = activeSpec else { return nil }
             return (spec, activeBackend, isFullyAccelerated)
         }) {
             return cached
         }
 
-        if ModelRegistry.supportsAppleCoreAIANE {
+        if Delegate.isNPUAvailable || ModelRegistry.supportsAppleCoreAIANE {
             do {
                 let spec = LiteClipModelSpec.rfdetrNanoANE
                 let modelURL = try await ModelRegistry.shared.ensureModel(spec, progress: { frac, msg in
-                    progress?(frac * 0.6, msg)
+                    progress?(frac * 0.65, msg)
                 })
-                let dispatchDir = try await LiteRTDispatchManager.shared.ensureAppleCoreAIDispatchDirectory { msg in
-                    progress?(0.7, msg)
-                }
-                progress?(0.8, "Compiling RF-DETR Nano on Apple Neural Engine (ANE)...")
-                let acc = try await Task.detached(priority: .userInitiated) { [self] in
-                    try self.loadModelSync(
+                progress?(0.8, "Loading RF-DETR Nano via MediaPipe Vision (ANE)...")
+                try await Task.detached(priority: .userInitiated) { [self] in
+                    try self.loadDetectorSync(
                         modelPath: modelURL.path,
                         spec: spec,
-                        backend: .ane,
-                        dispatchDirPath: dispatchDir.path
+                        delegate: .npu,
+                        backend: .ane
                     )
                 }.value
                 progress?(1.0, "RF-DETR Nano ready on ANE")
-                return (spec, .ane, acc)
+                return (spec, .ane, true)
             } catch {
-                // Fall through to Metal GPU variant if ANE compilation fails on a given OS build
                 unload()
                 progress?(0.5, "ANE unavailable (\(error.localizedDescription)); falling back to Metal GPU...")
             }
@@ -109,286 +79,89 @@ public final class RFDETRReframer: @unchecked Sendable {
         let gpuModelURL = try await ModelRegistry.shared.ensureModel(gpuSpec, progress: { frac, msg in
             progress?(0.5 + frac * 0.35, msg)
         })
-        progress?(0.9, "Compiling RF-DETR Nano on Metal GPU...")
-        let acc = try await Task.detached(priority: .userInitiated) { [self] in
-            try self.loadModelSync(
+        progress?(0.9, "Loading RF-DETR Nano via MediaPipe Vision (Metal GPU)...")
+        try await Task.detached(priority: .userInitiated) { [self] in
+            try self.loadDetectorSync(
                 modelPath: gpuModelURL.path,
                 spec: gpuSpec,
-                backend: .gpu,
-                dispatchDirPath: nil
+                delegate: .gpu,
+                backend: .gpu
             )
         }.value
         progress?(1.0, "RF-DETR Nano ready on Metal GPU")
-        return (gpuSpec, .gpu, acc)
+        return (gpuSpec, .gpu, true)
     }
 
-    private func loadModelSync(
+    private func loadDetectorSync(
         modelPath: String,
         spec: LiteClipModelSpec,
-        backend: HardwareBackend,
-        dispatchDirPath: String?
-    ) throws -> Bool {
-        lock.lock()
-        defer { lock.unlock() }
-
-        let cacheDir = ModelRegistry.shared.cacheDir(for: spec.id).path
-
-        var createdEnv: LiteRtEnvironment?
-        try cacheDir.withCString { cacheCStr in
-            if let dispatchDirPath {
-                try dispatchDirPath.withCString { dispatchCStr in
-                    var envOpts: [LiteRtEnvOption] = [
-                        LiteRtEnvOption(
-                            tag: kLiteRtEnvOptionTagDispatchLibraryDir,
-                            value: LiteRtAny(type: kLiteRtAnyTypeString, .init(str_value: dispatchCStr))
-                        ),
-                        LiteRtEnvOption(
-                            tag: kLiteRtEnvOptionTagCompilerCacheDir,
-                            value: LiteRtAny(type: kLiteRtAnyTypeString, .init(str_value: cacheCStr))
-                        )
-                    ]
-                    let status = LiteRtCreateEnvironment(Int32(envOpts.count), &envOpts, &createdEnv)
-                    try Self.check(status, "LiteRtCreateEnvironment(ANE)")
-                }
-            } else {
-                var envOpts: [LiteRtEnvOption] = [
-                    LiteRtEnvOption(
-                        tag: kLiteRtEnvOptionTagCompilerCacheDir,
-                        value: LiteRtAny(type: kLiteRtAnyTypeString, .init(str_value: cacheCStr))
-                    )
-                ]
-                let status = LiteRtCreateEnvironment(Int32(envOpts.count), &envOpts, &createdEnv)
-                try Self.check(status, "LiteRtCreateEnvironment(GPU)")
-            }
+        delegate: Delegate,
+        backend: HardwareBackend
+    ) throws {
+        let options = ObjectDetectorOptions(
+            baseOptions: BaseOptions(modelAssetPath: modelPath, delegate: delegate),
+            runningMode: .image,
+            maxResults: 20,
+            scoreThreshold: 0.25
+        )
+        let created = try ObjectDetector(options: options)
+        lock.withLock {
+            self.detector = created
+            self.activeSpec = spec
+            self.activeBackend = backend
+            self.isFullyAccelerated = (backend != .cpu)
+            self.debugSignatureSummary = "MediaPipeTasksVision.ObjectDetector (\(spec.fileName), delegate=\(backend.badgeLabel))"
         }
-        guard let createdEnv else {
-            throw RFDETRReframerError.runtimeError("LiteRtCreateEnvironment returned NULL.")
-        }
-
-        var createdModel: LiteRtModel?
-        let modelStatus = modelPath.withCString { cPath in
-            LiteRtCreateModelFromFile(createdEnv, cPath, &createdModel)
-        }
-        guard modelStatus == kLiteRtStatusOk, let createdModel else {
-            LiteRtDestroyEnvironment(createdEnv)
-            throw RFDETRReframerError.runtimeError("LiteRtCreateModelFromFile failed (status \(modelStatus.rawValue)).")
-        }
-
-        var options: LiteRtOptions?
-        let optStatus = LiteRtCreateOptions(&options)
-        guard optStatus == kLiteRtStatusOk, let options else {
-            LiteRtDestroyModel(createdModel)
-            LiteRtDestroyEnvironment(createdEnv)
-            throw RFDETRReframerError.runtimeError("LiteRtCreateOptions failed.")
-        }
-        defer { LiteRtDestroyOptions(options) }
-
-        let accelMask: Int32
-        switch backend {
-        case .ane:
-            accelMask = Int32(kLiteRtHwAcceleratorNpu.rawValue | kLiteRtHwAcceleratorCpu.rawValue)
-        case .gpu:
-            accelMask = Int32(kLiteRtHwAcceleratorGpu.rawValue | kLiteRtHwAcceleratorCpu.rawValue)
-        case .cpu:
-            accelMask = Int32(kLiteRtHwAcceleratorCpu.rawValue)
-        }
-        try Self.check(LiteRtSetOptionsHardwareAccelerators(options, accelMask), "LiteRtSetOptionsHardwareAccelerators")
-
-        var createdCompiled: LiteRtCompiledModel?
-        let cmStatus = LiteRtCreateCompiledModel(createdEnv, createdModel, options, &createdCompiled)
-        guard cmStatus == kLiteRtStatusOk, let createdCompiled else {
-            LiteRtDestroyModel(createdModel)
-            LiteRtDestroyEnvironment(createdEnv)
-            throw RFDETRReframerError.runtimeError("LiteRtCreateCompiledModel failed (status \(cmStatus.rawValue)).")
-        }
-
-        var fullyAccel = false
-        _ = LiteRtCompiledModelIsNonCpuFullyAccelerated(createdCompiled, &fullyAccel)
-        if !fullyAccel {
-            _ = LiteRtCompiledModelIsFullyAccelerated(createdCompiled, &fullyAccel)
-        }
-
-        // Inspect signature 0 inputs and outputs
-        var sig: LiteRtSignature?
-        try Self.check(LiteRtGetModelSignature(createdModel, 0, &sig), "LiteRtGetModelSignature")
-        guard let sig else {
-            LiteRtDestroyCompiledModel(createdCompiled)
-            LiteRtDestroyModel(createdModel)
-            LiteRtDestroyEnvironment(createdEnv)
-            throw RFDETRReframerError.runtimeError("Signature 0 missing.")
-        }
-
-        var numInputs: Int = 0
-        var numOutputs: Int = 0
-        try Self.check(LiteRtGetNumSignatureInputs(sig, &numInputs), "LiteRtGetNumSignatureInputs")
-        try Self.check(LiteRtGetNumSignatureOutputs(sig, &numOutputs), "LiteRtGetNumSignatureOutputs")
-
-        var inBufs: [LiteRtTensorBuffer] = []
-        var detectedH = 320
-        var detectedW = 320
-
-        for i in 0..<numInputs {
-            var tensor: LiteRtTensor?
-            try Self.check(LiteRtGetSignatureInputTensorByIndex(sig, i, &tensor), "GetSignatureInputTensorByIndex")
-            var tensorType = LiteRtRankedTensorType()
-            try Self.check(LiteRtGetRankedTensorType(tensor, &tensorType), "GetRankedTensorType(input)")
-            if i == 0 && tensorType.layout.rank == 4 {
-                detectedH = Int(tensorType.layout.dimensions.1)
-                detectedW = Int(tensorType.layout.dimensions.2)
-            }
-            var req: LiteRtTensorBufferRequirements?
-            try Self.check(
-                LiteRtGetCompiledModelInputBufferRequirements(createdCompiled, 0, i, &req),
-                "GetCompiledModelInputBufferRequirements"
-            )
-            var buf: LiteRtTensorBuffer?
-            try Self.check(
-                LiteRtCreateManagedTensorBufferFromRequirements(createdEnv, &tensorType, req, &buf),
-                "CreateManagedTensorBufferFromRequirements(input)"
-            )
-            if let buf { inBufs.append(buf) }
-        }
-
-        var outBufs: [LiteRtTensorBuffer] = []
-        var locIdx = -1
-        var catIdx = -1
-        var scoreIdx = -1
-        var queries = 100
-        var sigInfo: [String] = ["in=(\(detectedW)x\(detectedH))"]
-
-        for o in 0..<numOutputs {
-            var namePtr: UnsafePointer<CChar>?
-            _ = LiteRtGetSignatureOutputName(sig, o, &namePtr)
-            let name = namePtr.map { String(cString: $0).lowercased() } ?? ""
-
-            var tensor: LiteRtTensor?
-            try Self.check(LiteRtGetSignatureOutputTensorByIndex(sig, o, &tensor), "GetSignatureOutputTensorByIndex")
-            var tensorType = LiteRtRankedTensorType()
-            try Self.check(LiteRtGetRankedTensorType(tensor, &tensorType), "GetRankedTensorType(output)")
-
-            let rank = Int(tensorType.layout.rank)
-            let d0 = Int(tensorType.layout.dimensions.0)
-            let d1 = Int(tensorType.layout.dimensions.1)
-            let d2 = Int(tensorType.layout.dimensions.2)
-            sigInfo.append("out[\(o)]=\(name)[\(d0),\(d1),\(d2)](r=\(rank))")
-
-            if name.contains("loc") || name.contains("box") || (rank == 3 && d2 == 4) {
-                locIdx = o
-                if d1 > 0 { queries = d1 }
-            } else if name.contains("cat") || name.contains("class") {
-                catIdx = o
-                if d1 > 0 { queries = d1 }
-            } else if name.contains("score") || name.contains("conf") {
-                scoreIdx = o
-                if d1 > 0 { queries = d1 }
-            }
-
-            var req: LiteRtTensorBufferRequirements?
-            try Self.check(
-                LiteRtGetCompiledModelOutputBufferRequirements(createdCompiled, 0, o, &req),
-                "GetCompiledModelOutputBufferRequirements"
-            )
-            var buf: LiteRtTensorBuffer?
-            try Self.check(
-                LiteRtCreateManagedTensorBufferFromRequirements(createdEnv, &tensorType, req, &buf),
-                "CreateManagedTensorBufferFromRequirements(output)"
-            )
-            if let buf { outBufs.append(buf) }
-        }
-        // Fallback indices if signature names are generic
-        if locIdx < 0 { locIdx = 0 }
-        if catIdx < 0 { catIdx = min(1, max(0, numOutputs - 1)) }
-        if scoreIdx < 0 { scoreIdx = min(2, max(0, numOutputs - 1)) }
-        self.debugSignatureSummary = sigInfo.joined(separator: " | ") + " => loc=\(locIdx) cat=\(catIdx) score=\(scoreIdx)"
-
-        self.env = createdEnv
-        self.model = createdModel
-        self.compiledModel = createdCompiled
-        self.inputBuffers = inBufs
-        self.outputBuffers = outBufs
-        self.inputWidth = detectedW
-        self.inputHeight = detectedH
-        self.numQueries = queries
-        self.locationOutputIdx = locIdx
-        self.categoryOutputIdx = catIdx
-        self.scoreOutputIdx = scoreIdx
-        self.activeSpec = spec
-        self.activeBackend = backend
-        self.isFullyAccelerated = fullyAccel
-
-        return fullyAccel
     }
 
     public struct DetectedObject: Sendable {
         public let category: Int
+        public let categoryName: String?
         public let box: PersonDetection
+
+        public var isPerson: Bool {
+            if let name = categoryName?.lowercased(), !name.isEmpty {
+                return name == "person"
+            }
+            return category == 1 || category == 0
+        }
     }
 
-    /// Runs RF-DETR Nano on a single frame and returns all COCO detections for debugging or tracking.
+    /// Runs RF-DETR Nano via MediaPipe `ObjectDetector` on a single frame and returns all COCO detections.
     public func detectObjects(in image: CGImage, scoreThreshold: Float = 0.30) throws -> (detections: [DetectedObject], latencyMs: Double) {
         lock.lock()
         defer { lock.unlock() }
 
-        guard let cm = compiledModel,
-              let inBuf = inputBuffers.first,
-              outputBuffers.count > max(locationOutputIdx, max(categoryOutputIdx, scoreOutputIdx)) else {
-            throw RFDETRReframerError.runtimeError("RF-DETR model is not loaded.")
+        guard let detector else {
+            throw RFDETRReframerError.runtimeError("RF-DETR ObjectDetector is not loaded.")
         }
 
-        let rgbFloats = try Self.preprocessImageToRGB01(image, width: inputWidth, height: inputHeight)
+        let imgW = Double(max(1, image.width))
+        let imgH = Double(max(1, image.height))
+        let mpImage = try MPImage(cgImage: image)
 
-        // Write input tensor
-        var inHostPtr: UnsafeMutableRawPointer?
-        try Self.check(
-            LiteRtLockTensorBuffer(inBuf, &inHostPtr, kLiteRtTensorBufferLockModeWrite),
-            "LiteRtLockTensorBuffer(input)"
-        )
-        guard let inHostPtr else {
-            _ = LiteRtUnlockTensorBuffer(inBuf)
-            throw RFDETRReframerError.runtimeError("Null input host pointer.")
-        }
-        rgbFloats.withUnsafeBytes { src in
-            if let base = src.baseAddress {
-                memcpy(inHostPtr, base, src.count)
-            }
-        }
-        try Self.check(LiteRtUnlockTensorBuffer(inBuf), "LiteRtUnlockTensorBuffer(input)")
-
-        // Run inference on ANE (or Metal GPU)
         let t0 = CFAbsoluteTimeGetCurrent()
-        var inArr: [LiteRtTensorBuffer?] = inputBuffers.map { Optional($0) }
-        var outArr: [LiteRtTensorBuffer?] = outputBuffers.map { Optional($0) }
-        let runStatus = inArr.withUnsafeMutableBufferPointer { inPtr in
-            outArr.withUnsafeMutableBufferPointer { outPtr in
-                LiteRtRunCompiledModel(
-                    cm, 0,
-                    inPtr.count, inPtr.baseAddress,
-                    outPtr.count, outPtr.baseAddress
-                )
-            }
-        }
-        try Self.check(runStatus, "LiteRtRunCompiledModel")
+        let result = try detector.detect(image: mpImage)
         let latencyMs = (CFAbsoluteTimeGetCurrent() - t0) * 1000.0
 
-        // Read outputs
-        let locations = try readFloatOutput(outputBuffers[locationOutputIdx], count: numQueries * 4)
-        let categories = try readFloatOutput(outputBuffers[categoryOutputIdx], count: numQueries)
-        let scores = try readFloatOutput(outputBuffers[scoreOutputIdx], count: numQueries)
-
         var objects: [DetectedObject] = []
-        for q in 0..<numQueries {
-            let score = scores[q]
-            if score < scoreThreshold { continue }
-            let cat = Int(categories[q].rounded())
-
-            let base = q * 4
-            let ymin = Double(max(0, min(1, locations[base])))
-            let xmin = Double(max(0, min(1, locations[base + 1])))
-            let ymax = Double(max(0, min(1, locations[base + 2])))
-            let xmax = Double(max(0, min(1, locations[base + 3])))
+        objects.reserveCapacity(result.detections.count)
+        for det in result.detections {
+            guard let top = det.categories.first, top.score >= scoreThreshold else { continue }
+            let rect = det.boundingBox
+            let xmin = max(0.0, min(1.0, Double(rect.minX) / imgW))
+            let ymin = max(0.0, min(1.0, Double(rect.minY) / imgH))
+            let xmax = max(0.0, min(1.0, Double(rect.maxX) / imgW))
+            let ymax = max(0.0, min(1.0, Double(rect.maxY) / imgH))
             guard xmax > xmin + 0.01 && ymax > ymin + 0.01 else { continue }
 
-            objects.append(DetectedObject(category: cat, box: PersonDetection(minX: xmin, minY: ymin, maxX: xmax, maxY: ymax, score: score)))
+            objects.append(
+                DetectedObject(
+                    category: top.index,
+                    categoryName: top.categoryName,
+                    box: PersonDetection(minX: xmin, minY: ymin, maxX: xmax, maxY: ymax, score: top.score)
+                )
+            )
         }
         objects.sort { $0.box.score > $1.box.score }
         return (objects, latencyMs)
@@ -478,7 +251,7 @@ public final class RFDETRReframer: @unchecked Sendable {
             }.value
             totalLatencyMs += latencyMs
 
-            let people: [PersonDetection] = allObjects.filter { $0.category == 1 }.map { $0.box }
+            let people: [PersonDetection] = allObjects.filter { $0.isPerson }.map { $0.box }
             let subjectCandidates: [PersonDetection] = !people.isEmpty
                 ? people
                 : allObjects.filter { $0.box.score >= 0.50 }.map { $0.box }
@@ -614,7 +387,7 @@ public final class RFDETRReframer: @unchecked Sendable {
                     detectCount += 1
                     lastDetectTime = relTime
 
-                    let people: [PersonDetection] = allObjects.filter { $0.category == 1 }.map { $0.box }
+                    let people: [PersonDetection] = allObjects.filter { $0.isPerson }.map { $0.box }
                     let subjectCandidates: [PersonDetection] = !people.isEmpty
                         ? people
                         : allObjects.filter { $0.box.score >= 0.50 }.map { $0.box }
@@ -835,41 +608,6 @@ public final class RFDETRReframer: @unchecked Sendable {
         return s[s.count / 2]
     }
 
-    private static func preprocessImageToRGB01(_ image: CGImage, width: Int, height: Int) throws -> [Float] {
-        let bytesPerRow = width * 4
-        var rgba = [UInt8](repeating: 0, count: height * bytesPerRow)
-        let colorSpace = CGColorSpaceCreateDeviceRGB()
-        let bitmapInfo = CGImageAlphaInfo.noneSkipLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
-
-        guard let ctx = CGContext(
-            data: &rgba,
-            width: width,
-            height: height,
-            bitsPerComponent: 8,
-            bytesPerRow: bytesPerRow,
-            space: colorSpace,
-            bitmapInfo: bitmapInfo
-        ) else {
-            throw RFDETRReframerError.imagePrepFailed
-        }
-        ctx.interpolationQuality = .medium
-        ctx.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
-
-        var floats = [Float](repeating: 0, count: width * height * 3)
-        let scale: Float = 1.0 / 255.0
-        var dst = 0
-        var src = 0
-        let pixelCount = width * height
-        for _ in 0..<pixelCount {
-            floats[dst] = Float(rgba[src]) * scale
-            floats[dst + 1] = Float(rgba[src + 1]) * scale
-            floats[dst + 2] = Float(rgba[src + 2]) * scale
-            dst += 3
-            src += 4
-        }
-        return floats
-    }
-
     private static func computeFrameFingerprint(_ image: CGImage) -> [Float] {
         let w = 16, h = 16
         var rgba = [UInt8](repeating: 0, count: w * h * 4)
@@ -903,28 +641,5 @@ public final class RFDETRReframer: @unchecked Sendable {
             sum += abs(a[i] - b[i])
         }
         return sum / Float(a.count)
-    }
-
-    private func readFloatOutput(_ buffer: LiteRtTensorBuffer, count: Int) throws -> [Float] {
-        var hostPtr: UnsafeMutableRawPointer?
-        try Self.check(
-            LiteRtLockTensorBuffer(buffer, &hostPtr, kLiteRtTensorBufferLockModeRead),
-            "LiteRtLockTensorBuffer(output)"
-        )
-        defer { _ = LiteRtUnlockTensorBuffer(buffer) }
-        guard let hostPtr else {
-            throw RFDETRReframerError.runtimeError("Null output host pointer.")
-        }
-        var packedSize: Int = 0
-        _ = LiteRtGetTensorBufferPackedSize(buffer, &packedSize)
-        let safeCount = min(count, packedSize > 0 ? packedSize / MemoryLayout<Float>.size : count)
-        let typed = hostPtr.bindMemory(to: Float.self, capacity: safeCount)
-        return Array(UnsafeBufferPointer(start: typed, count: safeCount))
-    }
-
-    private static func check(_ status: LiteRtStatus, _ op: String) throws {
-        guard status == kLiteRtStatusOk else {
-            throw RFDETRReframerError.runtimeError("\(op) failed with LiteRT status \(status.rawValue).")
-        }
     }
 }

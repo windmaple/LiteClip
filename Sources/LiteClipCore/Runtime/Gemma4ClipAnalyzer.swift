@@ -1,4 +1,3 @@
-import CLiteRTLM
 import Foundation
 
 public enum Gemma4AnalyzerError: LocalizedError {
@@ -13,17 +12,73 @@ public enum Gemma4AnalyzerError: LocalizedError {
     }
 }
 
-private struct SendableOpaquePointer: @unchecked Sendable {
-    let value: OpaquePointer
+private struct LLMWorkerRequest: Codable {
+    struct PromptPair: Codable {
+        let system: String
+        let user: String
+    }
+
+    let modelPath: String
+    let cacheDir: String
+    let maxTokens: Int
+    let enableMTP: Bool
+    let maxOutputTokens: Int
+    let prompts: [PromptPair]
+}
+
+private struct LLMWorkerResponse: Codable {
+    let actualMaxTokens: Int
+    let replies: [String]
+}
+
+private final class StderrProgressCollector: @unchecked Sendable {
+    private let lock = NSLock()
+    private var partialLine = ""
+    private var tail: [String] = []
+    private let onProgress: (@Sendable (Double, String) -> Void)?
+
+    init(onProgress: (@Sendable (Double, String) -> Void)?) {
+        self.onProgress = onProgress
+    }
+
+    func append(_ data: Data) {
+        guard !data.isEmpty, let chunk = String(data: data, encoding: .utf8) else { return }
+        let updates: [(Double, String)] = lock.withLock {
+            partialLine += chunk
+            let lines = partialLine.components(separatedBy: "\n")
+            partialLine = lines.last ?? ""
+            var parsed: [(Double, String)] = []
+            for line in lines.dropLast() {
+                if line.hasPrefix("LITECLIP_PROGRESS ") {
+                    let rest = line.dropFirst("LITECLIP_PROGRESS ".count)
+                    if let spaceIdx = rest.firstIndex(of: " "),
+                       let frac = Double(rest[..<spaceIdx]) {
+                        let msg = String(rest[rest.index(after: spaceIdx)...])
+                        parsed.append((frac, msg))
+                    }
+                } else if !line.trimmingCharacters(in: .whitespaces).isEmpty {
+                    tail.append(line)
+                    if tail.count > 20 { tail.removeFirst() }
+                }
+            }
+            return parsed
+        }
+        for (frac, msg) in updates {
+            onProgress?(frac, msg)
+        }
+    }
+
+    func joinedTail() -> String {
+        lock.withLock { tail.joined(separator: "\n") }
+    }
 }
 
 /// On-device viral clip discovery, virality scoring, hook generation, and keyword extraction
-/// powered by `litert-community/gemma-4-31B-it-litert-lm` on Metal GPU with MTP speculative decoding.
+/// powered by `litert-community/gemma-4-31B-it-litert-lm` via the official `LiteRTLM` Swift SDK
+/// running in the isolated `liteclip-llm` helper process (Metal GPU + MTP speculative decoding).
 public final class Gemma4ClipAnalyzer: @unchecked Sendable {
     private let lock = NSLock()
-    private var engineHandle: OpaquePointer?
-    private var loadedModelID: String?
-    private var loadedMaxTokens: Int = 16384
+    private var activeProcess: Process?
     private var activeBackend: HardwareBackend = .gpu
 
     public init() {}
@@ -33,14 +88,13 @@ public final class Gemma4ClipAnalyzer: @unchecked Sendable {
     }
 
     public func unload() {
-        let handle = lock.withLock { () -> OpaquePointer? in
-            let h = engineHandle
-            engineHandle = nil
-            loadedModelID = nil
-            return h
+        let proc = lock.withLock { () -> Process? in
+            let p = activeProcess
+            activeProcess = nil
+            return p
         }
-        if let handle {
-            litert_lm_engine_delete(handle)
+        if let proc, proc.isRunning {
+            proc.terminate()
         }
     }
 
@@ -49,93 +103,12 @@ public final class Gemma4ClipAnalyzer: @unchecked Sendable {
         progress: (@Sendable (Double, String) -> Void)? = nil
     ) async throws -> (spec: LiteClipModelSpec, backend: HardwareBackend) {
         let spec = ModelRegistry.shared.spec(for: option)
-        let modelURL = try await ModelRegistry.shared.ensureModel(spec, progress: { frac, msg in
-            progress?(frac * 0.75, msg)
+        _ = try await ModelRegistry.shared.ensureModel(spec, progress: { frac, msg in
+            progress?(frac * 0.9, msg)
         })
-
-        if let cachedBackend = lock.withLock({ engineHandle != nil && loadedModelID == spec.id ? activeBackend : nil }) {
-            return (spec, cachedBackend)
-        }
-
-        let targetBackend: HardwareBackend = .gpu
-        progress?(0.85, "Loading \(spec.displayName) on \(targetBackend.badgeLabel)...")
-
-        let cacheDir = ModelRegistry.shared.cacheDir(for: spec.id).path
-        let enableMTP = option.supportsSpeculativeDecoding
-        let tokenLadder: [Int] = {
-            var candidates = [option.maxTokens, 8192, 6144, 4096]
-            candidates = candidates.filter { $0 <= option.maxTokens }
-            var unique: [Int] = []
-            for v in candidates where !unique.contains(v) { unique.append(v) }
-            return unique
-        }()
-
-        let (boxedHandle, actualMaxTokens): (SendableOpaquePointer, Int) = try await Task.detached(priority: .userInitiated) {
-            var lastError: Error?
-            for candidateTokens in tokenLadder {
-                var settings: OpaquePointer?
-                try Self.check(
-                    litert_lm_engine_settings_create(modelURL.path, "gpu", nil, nil, &settings),
-                    "litert_lm_engine_settings_create(gpu)"
-                )
-                guard let settings else {
-                    throw Gemma4AnalyzerError.runtimeError("Failed to allocate LiteRT-LM settings.")
-                }
-                defer { litert_lm_engine_settings_delete(settings) }
-
-                try Self.check(
-                    litert_lm_engine_settings_set_cache_dir(settings, cacheDir),
-                    "litert_lm_engine_settings_set_cache_dir"
-                )
-                try Self.check(
-                    litert_lm_engine_settings_set_max_num_tokens(settings, Int32(candidateTokens)),
-                    "litert_lm_engine_settings_set_max_num_tokens"
-                )
-                // Use ringbuffers for local sliding-window attention layers (dramatically lowers KV-cache VRAM on Gemma 4 31B)
-                _ = litert_lm_engine_settings_set_use_ringbuffers_local_attention(settings, true)
-
-                // Enable MTP speculative decoding for Gemma 4 31B
-                if enableMTP {
-                    var specConfig: OpaquePointer?
-                    if litert_lm_speculative_decoding_config_create(&specConfig) == kLiteRtLmStatusOk,
-                       let specConfig {
-                        defer { litert_lm_speculative_decoding_config_delete(specConfig) }
-                        _ = litert_lm_speculative_decoding_config_set_mode(specConfig, kLiteRtLmSpeculativeDecodingModeOn)
-                        _ = litert_lm_engine_settings_set_speculative_decoding_config(settings, specConfig)
-                    }
-                }
-
-                var engine: OpaquePointer?
-                let status = litert_lm_engine_create(settings, &engine)
-                if status == kLiteRtLmStatusOk, let engine {
-                    return (SendableOpaquePointer(value: engine), candidateTokens)
-                }
-                let detail = litert_lm_get_last_error_message().map { String(cString: $0) } ?? "status \(status.rawValue)"
-                let err = Gemma4AnalyzerError.runtimeError("litert_lm_engine_create(\(spec.id)-gpu) failed: \(detail)")
-                lastError = err
-                // Automatically step down context length if GPU memory budget was exceeded
-                if detail.localizedCaseInsensitiveContains("resource_exhausted") || detail.localizedCaseInsensitiveContains("Not enough GPU memory") {
-                    continue
-                }
-                throw err
-            }
-            throw lastError ?? Gemma4AnalyzerError.runtimeError("LiteRT-LM engine failed to initialize for \(spec.displayName).")
-        }.value
-
-        let old = lock.withLock { () -> OpaquePointer? in
-            let prev = engineHandle
-            engineHandle = boxedHandle.value
-            loadedModelID = spec.id
-            loadedMaxTokens = actualMaxTokens
-            activeBackend = targetBackend
-            return prev
-        }
-        if let old {
-            litert_lm_engine_delete(old)
-        }
-
-        progress?(1.0, "\(spec.displayName) ready on \(targetBackend.badgeLabel)")
-        return (spec, targetBackend)
+        _ = try Self.locateWorkerExecutable()
+        progress?(1.0, "\(spec.displayName) ready on \(activeBackend.badgeLabel)")
+        return (spec, activeBackend)
     }
 
     /// Last raw text emitted by the LLM (useful for CLI debugging and diagnosing parse fallbacks).
@@ -151,30 +124,19 @@ public final class Gemma4ClipAnalyzer: @unchecked Sendable {
             throw Gemma4AnalyzerError.emptyTranscript
         }
         let startClock = CFAbsoluteTimeGetCurrent()
-        let (spec, backend) = try await ensureLoaded(option: config.llmModel, progress: { frac, msg in
-            progress?(frac * 0.25, msg)
+        let spec = ModelRegistry.shared.spec(for: config.llmModel)
+        let modelURL = try await ModelRegistry.shared.ensureModel(spec, progress: { frac, msg in
+            progress?(frac * 0.15, msg)
         })
+        let cacheDir = ModelRegistry.shared.cacheDir(for: spec.id).path
+        let backend: HardwareBackend = .gpu
 
-        // Scale transcript window size to the actual allocated KV context so we never overflow context
-        // when GPU memory budget stepped down maxTokens (e.g. 16384 -> 8192).
-        let effectiveTokens = lock.withLock { loadedMaxTokens }
-        let budgetRatio = Double(max(4096, effectiveTokens - 2048)) / Double(max(4096, config.llmModel.maxTokens - 2048))
-        let maxPromptChars = max(7_500, Int(Double(config.llmModel.maxPromptChars) * min(1.0, budgetRatio)))
-        let windows = Self.partitionSegmentsIntoWindows(transcript.segments, maxChars: maxPromptChars)
-
-        var rawCandidates: [ViralClipCandidate] = []
+        let windows = Self.partitionSegmentsIntoWindows(transcript.segments, maxChars: config.llmModel.maxPromptChars)
         let totalWindows = max(1, windows.count)
+        let clipsWanted = Self.clipsWantedPerWindow(maxClips: config.maxClips, totalWindows: totalWindows)
 
-        for (wIdx, segSlice) in windows.enumerated() {
-            try Task.checkCancellation()
-            let frac = 0.25 + 0.70 * (Double(wIdx) / Double(totalWindows))
-            progress?(
-                frac,
-                "\(config.llmModel.shortName) (\(backend.badgeLabel)) analyzing viral moments (section \(wIdx + 1)/\(totalWindows))..."
-            )
-
-            let clipsWanted = Self.clipsWantedPerWindow(maxClips: config.maxClips, totalWindows: totalWindows)
-            let (systemPrompt, userPrompt) = Self.buildClipDiscoveryPrompt(
+        let promptPairs: [LLMWorkerRequest.PromptPair] = windows.map { segSlice in
+            let (sys, usr) = Self.buildClipDiscoveryPrompt(
                 segments: segSlice,
                 videoDuration: transcript.duration,
                 clipsWanted: clipsWanted,
@@ -182,15 +144,25 @@ public final class Gemma4ClipAnalyzer: @unchecked Sendable {
                 maxSec: config.maxClipSeconds,
                 customFocus: config.customFocusPrompt
             )
+            return LLMWorkerRequest.PromptPair(system: sys, user: usr)
+        }
 
-            let rawReply = try await generate(
-                systemPrompt: systemPrompt,
-                userPrompt: userPrompt,
-                maxOutputTokens: 2048,
-                enableSpeculative: config.llmModel.supportsSpeculativeDecoding
-            )
+        let workerRequest = LLMWorkerRequest(
+            modelPath: modelURL.path,
+            cacheDir: cacheDir,
+            maxTokens: config.llmModel.maxTokens,
+            enableMTP: config.llmModel.supportsSpeculativeDecoding,
+            maxOutputTokens: 2048,
+            prompts: promptPairs
+        )
+
+        let response = try await runWorker(request: workerRequest) { frac, msg in
+            progress?(0.15 + frac * 0.82, msg)
+        }
+
+        var rawCandidates: [ViralClipCandidate] = []
+        for rawReply in response.replies {
             self.lastRawModelOutput = rawReply
-
             let parsed = Self.parseClipCandidatesJSON(
                 rawReply,
                 allSegments: transcript.segments,
@@ -234,7 +206,7 @@ public final class Gemma4ClipAnalyzer: @unchecked Sendable {
         return (finalClips, backend, elapsed)
     }
 
-    // MARK: - Low-Level LiteRT-LM Generation
+    // MARK: - Isolated LiteRTLM Helper Execution
 
     public func generate(
         systemPrompt: String,
@@ -242,130 +214,98 @@ public final class Gemma4ClipAnalyzer: @unchecked Sendable {
         maxOutputTokens: Int = 1024,
         enableSpeculative: Bool = true
     ) async throws -> String {
-        try await Task.detached(priority: .userInitiated) { [self] in
-            try self.generateSync(
-                systemPrompt: systemPrompt,
-                userPrompt: userPrompt,
-                maxOutputTokens: maxOutputTokens,
-                enableSpeculative: enableSpeculative
-            )
-        }.value
+        let spec = ModelRegistry.shared.spec(for: .gemma4_31B_GPU)
+        let modelURL = try await ModelRegistry.shared.ensureModel(spec)
+        let cacheDir = ModelRegistry.shared.cacheDir(for: spec.id).path
+        let req = LLMWorkerRequest(
+            modelPath: modelURL.path,
+            cacheDir: cacheDir,
+            maxTokens: ClipLLMOption.gemma4_31B_GPU.maxTokens,
+            enableMTP: enableSpeculative,
+            maxOutputTokens: maxOutputTokens,
+            prompts: [LLMWorkerRequest.PromptPair(system: systemPrompt, user: userPrompt)]
+        )
+        let resp = try await runWorker(request: req, progress: nil)
+        return resp.replies.first ?? ""
     }
 
-    private func generateSync(
-        systemPrompt: String,
-        userPrompt: String,
-        maxOutputTokens: Int,
-        enableSpeculative: Bool
-    ) throws -> String {
-        lock.lock()
-        defer { lock.unlock() }
+    private func runWorker(
+        request: LLMWorkerRequest,
+        progress: (@Sendable (Double, String) -> Void)?
+    ) async throws -> LLMWorkerResponse {
+        let workerURL = try Self.locateWorkerExecutable()
+        let requestData = try JSONEncoder().encode(request)
 
-        guard let engine = engineHandle else {
-            throw Gemma4AnalyzerError.runtimeError("Gemma 4 engine is not loaded.")
+        return try await withTaskCancellationHandler {
+            try await Task.detached(priority: .userInitiated) { [self] in
+                let proc = Process()
+                proc.executableURL = workerURL
+                let stdinPipe = Pipe()
+                let stdoutPipe = Pipe()
+                let stderrPipe = Pipe()
+                proc.standardInput = stdinPipe
+                proc.standardOutput = stdoutPipe
+                proc.standardError = stderrPipe
+
+                let collector = StderrProgressCollector(onProgress: progress)
+                stderrPipe.fileHandleForReading.readabilityHandler = { handle in
+                    collector.append(handle.availableData)
+                }
+
+                self.lock.withLock { self.activeProcess = proc }
+                defer {
+                    stderrPipe.fileHandleForReading.readabilityHandler = nil
+                    self.lock.withLock {
+                        if self.activeProcess === proc { self.activeProcess = nil }
+                    }
+                }
+
+                try proc.run()
+                stdinPipe.fileHandleForWriting.write(requestData)
+                try? stdinPipe.fileHandleForWriting.close()
+
+                let outData = stdoutPipe.fileHandleForReading.readDataToEndOfFile()
+                proc.waitUntilExit()
+
+                if Task.isCancelled {
+                    throw CancellationError()
+                }
+                guard proc.terminationStatus == 0 else {
+                    let tail = collector.joinedTail()
+                    throw Gemma4AnalyzerError.runtimeError(
+                        "liteclip-llm exited with status \(proc.terminationStatus): \(tail)"
+                    )
+                }
+                return try JSONDecoder().decode(LLMWorkerResponse.self, from: outData)
+            }.value
+        } onCancel: {
+            self.unload()
         }
+    }
 
-        var sessionConfig: OpaquePointer?
-        try Self.check(litert_lm_session_config_create(&sessionConfig), "litert_lm_session_config_create")
-        guard let sessionConfig else { throw Gemma4AnalyzerError.runtimeError("Null session config.") }
-        defer { litert_lm_session_config_delete(sessionConfig) }
+    private static func locateWorkerExecutable() throws -> URL {
+        let fm = FileManager.default
+        var candidates: [URL] = []
 
-        var samplerParams: OpaquePointer?
-        if litert_lm_sampler_params_create(kLiteRtLmSamplerTypeTopP, &samplerParams) == kLiteRtLmStatusOk,
-           let samplerParams {
-            defer { litert_lm_sampler_params_delete(samplerParams) }
-            _ = litert_lm_sampler_params_set_top_k(samplerParams, 40)
-            _ = litert_lm_sampler_params_set_top_p(samplerParams, 0.92)
-            _ = litert_lm_sampler_params_set_temperature(samplerParams, 0.25)
-            _ = litert_lm_sampler_params_set_seed(samplerParams, 42)
-            _ = litert_lm_session_config_set_sampler_params(sessionConfig, samplerParams)
+        if let mainExec = Bundle.main.executableURL {
+            candidates.append(mainExec.deletingLastPathComponent().appendingPathComponent("liteclip-llm"))
         }
+        let arg0URL = URL(fileURLWithPath: CommandLine.arguments[0]).standardizedFileURL
+        candidates.append(arg0URL.deletingLastPathComponent().appendingPathComponent("liteclip-llm"))
 
-        if enableSpeculative {
-            var specConfig: OpaquePointer?
-            if litert_lm_speculative_decoding_config_create(&specConfig) == kLiteRtLmStatusOk,
-               let specConfig {
-                defer { litert_lm_speculative_decoding_config_delete(specConfig) }
-                _ = litert_lm_speculative_decoding_config_set_mode(specConfig, kLiteRtLmSpeculativeDecodingModeOn)
-                _ = litert_lm_session_config_set_speculative_decoding_config(sessionConfig, specConfig)
+        let cwd = URL(fileURLWithPath: fm.currentDirectoryPath, isDirectory: true)
+        candidates.append(cwd.appendingPathComponent("LiteClip.app/Contents/MacOS/liteclip-llm"))
+        candidates.append(cwd.appendingPathComponent(".build/release/liteclip-llm"))
+        candidates.append(cwd.appendingPathComponent(".build/debug/liteclip-llm"))
+
+        for url in candidates {
+            if fm.isExecutableFile(atPath: url.path) {
+                return url
             }
         }
-
-        var convConfig: OpaquePointer?
-        try Self.check(litert_lm_conversation_config_create(&convConfig), "litert_lm_conversation_config_create")
-        guard let convConfig else { throw Gemma4AnalyzerError.runtimeError("Null conversation config.") }
-        defer { litert_lm_conversation_config_delete(convConfig) }
-
-        try Self.check(
-            litert_lm_conversation_config_set_session_config(convConfig, sessionConfig),
-            "litert_lm_conversation_config_set_session_config"
+        throw Gemma4AnalyzerError.runtimeError(
+            "Could not locate `liteclip-llm` helper binary. Rebuild LiteClip via `./build_app.sh` or `swift build`."
         )
-
-        let systemJSON = try Self.serializeJSON([["type": "text", "text": systemPrompt]])
-        try Self.check(
-            litert_lm_conversation_config_set_system_message(convConfig, systemJSON),
-            "litert_lm_conversation_config_set_system_message"
-        )
-
-        // Disable thinking for fastest direct JSON output from Gemma 4 31B
-        let extraContextJSON = try Self.serializeJSON(["enable_thinking": false, "reasoning_effort": "off"])
-        _ = litert_lm_conversation_config_set_extra_context(convConfig, extraContextJSON)
-
-        var thinkingConfig: OpaquePointer?
-        if litert_lm_thinking_config_create(&thinkingConfig) == kLiteRtLmStatusOk,
-           let thinkingConfig {
-            defer { litert_lm_thinking_config_delete(thinkingConfig) }
-            _ = litert_lm_thinking_config_set_enable_thinking(thinkingConfig, false)
-            _ = litert_lm_thinking_config_set_thinking_token_budget(thinkingConfig, 0)
-            _ = litert_lm_conversation_config_set_thinking_config(convConfig, thinkingConfig)
-        }
-
-        var conversation: OpaquePointer?
-        try Self.check(
-            litert_lm_conversation_create(engine, convConfig, &conversation),
-            "litert_lm_conversation_create"
-        )
-        guard let conversation else { throw Gemma4AnalyzerError.runtimeError("Null conversation.") }
-        defer { litert_lm_conversation_delete(conversation) }
-
-        var optionalArgs: OpaquePointer?
-        try Self.check(
-            litert_lm_conversation_optional_args_create(&optionalArgs),
-            "litert_lm_conversation_optional_args_create"
-        )
-        guard let optionalArgs else { throw Gemma4AnalyzerError.runtimeError("Null optional args.") }
-        defer { litert_lm_conversation_optional_args_delete(optionalArgs) }
-        _ = litert_lm_conversation_optional_args_set_max_output_tokens(optionalArgs, Int32(maxOutputTokens))
-
-        if litert_lm_thinking_config_create(&thinkingConfig) == kLiteRtLmStatusOk,
-           let thinkingConfig {
-            defer { litert_lm_thinking_config_delete(thinkingConfig) }
-            _ = litert_lm_thinking_config_set_enable_thinking(thinkingConfig, false)
-            _ = litert_lm_thinking_config_set_thinking_token_budget(thinkingConfig, 0)
-            _ = litert_lm_conversation_optional_args_set_thinking_config(optionalArgs, thinkingConfig)
-        }
-
-        let userJSON = try Self.serializeJSON([
-            "role": "user",
-            "content": [["type": "text", "text": userPrompt]]
-        ])
-
-        var responsePtr: OpaquePointer?
-        try Self.check(
-            litert_lm_conversation_send_message(conversation, userJSON, extraContextJSON, optionalArgs, &responsePtr),
-            "litert_lm_conversation_send_message"
-        )
-        guard let responsePtr else { throw Gemma4AnalyzerError.runtimeError("Null response.") }
-        defer { litert_lm_json_response_delete(responsePtr) }
-
-        var responseCStr: UnsafePointer<CChar>?
-        try Self.check(
-            litert_lm_json_response_get_string(responsePtr, &responseCStr),
-            "litert_lm_json_response_get_string"
-        )
-        guard let responseCStr else { throw Gemma4AnalyzerError.runtimeError("Null response text.") }
-
-        return Self.extractAssistantText(fromResponseJSON: String(cString: responseCStr))
     }
 
     // MARK: - Prompt Engineering & Robust Parsing
@@ -823,33 +763,5 @@ public final class Gemma4ClipAnalyzer: @unchecked Sendable {
         if let n = any as? NSNumber { return n.intValue }
         if let s = any as? String { return Int(s.trimmingCharacters(in: .whitespacesAndNewlines)) }
         return nil
-    }
-
-    private static func serializeJSON(_ object: Any) throws -> String {
-        let data = try JSONSerialization.data(withJSONObject: object)
-        guard let str = String(data: data, encoding: .utf8) else {
-            throw Gemma4AnalyzerError.runtimeError("Failed to serialize JSON.")
-        }
-        return str
-    }
-
-    private static func extractAssistantText(fromResponseJSON rawJSON: String) -> String {
-        guard let data = rawJSON.data(using: .utf8),
-              let dict = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-            return rawJSON
-        }
-        if let str = dict["content"] as? String { return str }
-        if let items = dict["content"] as? [[String: Any]] {
-            let texts = items.compactMap { ($0["type"] as? String) == "text" ? ($0["text"] as? String) : nil }
-            if !texts.isEmpty { return texts.joined() }
-        }
-        return rawJSON
-    }
-
-    private static func check(_ status: LiteRtLmStatusCode, _ op: String) throws {
-        guard status == kLiteRtLmStatusOk else {
-            let detail = litert_lm_get_last_error_message().map { String(cString: $0) } ?? "status \(status.rawValue)"
-            throw Gemma4AnalyzerError.runtimeError("\(op) failed: \(detail)")
-        }
     }
 }

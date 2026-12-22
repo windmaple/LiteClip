@@ -273,11 +273,6 @@ public final class LiteClipViewModel: ObservableObject {
 
         Task {
             do {
-                if spec.preferredBackend == .ane && ModelRegistry.supportsAppleCoreAIANE {
-                    _ = try await LiteRTDispatchManager.shared.ensureAppleCoreAIDispatchDirectory { msg in
-                        Task { @MainActor in self.modelDownloadMessage = msg }
-                    }
-                }
                 _ = try await ModelRegistry.shared.ensureModel(spec) { frac, msg in
                     Task { @MainActor in
                         self.modelDownloadProgress = frac

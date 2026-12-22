@@ -72,7 +72,7 @@ public struct LiteClipModelSpec: Identifiable, Hashable, Sendable {
         ByteCountFormatter.string(fromByteCount: estimatedBytes, countStyle: .file)
     }
 
-    // MARK: - LLM (Gemma 4 31B on Metal GPU with MTP speculative decoding)
+    // MARK: - LLM (Gemma 4 31B via LiteRTLM Swift SDK on Metal GPU with MTP)
 
     public static let gemma4_31B_GPU = LiteClipModelSpec(
         id: "gemma4-31b-gpu",
@@ -82,10 +82,10 @@ public struct LiteClipModelSpec: Identifiable, Hashable, Sendable {
         fileName: "gemma-4-31B-it-gpu.litertlm",
         preferredBackend: .gpu,
         estimatedBytes: 20_129_961_588,
-        notes: "Gemma 4 31B dense model on Metal GPU with MTP speculative decoding & up to 256K context (32GB+ Mac)"
+        notes: "Gemma 4 31B dense model via LiteRTLM Swift SDK on Metal GPU with MTP speculative decoding (~20 GB GPU RAM, 32GB+ Mac)"
     )
 
-    // MARK: - ASR (Qwen3-ASR 0.6B via LiteRT on Metal GPU)
+    // MARK: - ASR (Qwen3-ASR 0.6B via MediaPipeTasksAudio on Metal GPU)
 
     public static let qwen3ASR06B = LiteClipModelSpec(
         id: "qwen3-asr-0.6b",
@@ -95,10 +95,10 @@ public struct LiteClipModelSpec: Identifiable, Hashable, Sendable {
         fileName: "qwen3_asr_0.6b_5s_i8.litertlm",
         preferredBackend: .gpu,
         estimatedBytes: 959_627_232,
-        notes: "Official litert-community INT8 Qwen3-ASR 0.6B (.litertlm) on Metal GPU via LiteRT (~10-15x real-time, 52 languages/dialects)"
+        notes: "Official litert-community INT8 Qwen3-ASR 0.6B (.litertlm) via MediaPipeTasksAudio on Metal GPU (52 languages/dialects)"
     )
 
-    // MARK: - Vision (RF-DETR Nano 320 on ANE with Metal GPU fallback)
+    // MARK: - Vision (RF-DETR Nano 320 via MediaPipeTasksVision on ANE with Metal GPU fallback)
 
     public static let rfdetrNanoANE = LiteClipModelSpec(
         id: "rfdetr-nano-ane",
@@ -108,7 +108,7 @@ public struct LiteClipModelSpec: Identifiable, Hashable, Sendable {
         fileName: "rfdetr_nano_ane_apple_silicon_320_q100.tflite",
         preferredBackend: .ane,
         estimatedBytes: 56_940_000,
-        notes: "100% single-partition ANE person detector for 9:16 active speaker reframing"
+        notes: "MediaPipeTasksVision ObjectDetector on Apple Neural Engine (Delegate.npu) for 9:16 active speaker reframing"
     )
 
     public static let rfdetrNanoGPU = LiteClipModelSpec(
@@ -172,7 +172,6 @@ public final class ModelRegistry: @unchecked Sendable {
     public let rootURL: URL
     public let modelsDirURL: URL
     public let cacheDirURL: URL
-    public let dispatchDirURL: URL
     public let exportsDirURL: URL
 
     /// Optional read-only shared cache directories so identical weights already downloaded
@@ -189,7 +188,6 @@ public final class ModelRegistry: @unchecked Sendable {
         self.rootURL = appSupport.appendingPathComponent("LiteClip", isDirectory: true)
         self.modelsDirURL = rootURL.appendingPathComponent("models", isDirectory: true)
         self.cacheDirURL = rootURL.appendingPathComponent("litert_cache", isDirectory: true)
-        self.dispatchDirURL = rootURL.appendingPathComponent("litert_dispatch", isDirectory: true)
 
         let moviesDir = FileManager.default.urls(for: .moviesDirectory, in: .userDomainMask).first
             ?? FileManager.default.temporaryDirectory
@@ -204,7 +202,6 @@ public final class ModelRegistry: @unchecked Sendable {
 
         try? FileManager.default.createDirectory(at: modelsDirURL, withIntermediateDirectories: true)
         try? FileManager.default.createDirectory(at: cacheDirURL, withIntermediateDirectories: true)
-        try? FileManager.default.createDirectory(at: dispatchDirURL, withIntermediateDirectories: true)
         try? FileManager.default.createDirectory(at: exportsDirURL, withIntermediateDirectories: true)
     }
 

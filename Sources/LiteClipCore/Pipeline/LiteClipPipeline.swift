@@ -26,9 +26,9 @@ public struct PipelineResult: Codable, Sendable {
 }
 
 /// Orchestrates the complete on-device LiteClip pipeline:
-/// 1. Qwen3-ASR 0.6B (Metal GPU via LiteRT) -> timed transcript + word alignment
-/// 2. Gemma 4 31B (Metal GPU via LiteRT-LM) -> viral clip discovery, scoring, hooks & highlight keywords
-/// 3. RF-DETR Nano 320 (ANE via LiteRT C API) -> 9:16 active-speaker reframing trajectory
+/// 1. Qwen3-ASR 0.6B (`MediaPipeTasksAudio.AudioTranscriber`, Metal GPU) -> timed transcript + word alignment
+/// 2. Gemma 4 31B (`LiteRTLM` Swift SDK via `liteclip-llm`, Metal GPU + MTP) -> viral clip discovery & scoring
+/// 3. RF-DETR Nano 320 (`MediaPipeTasksVision.ObjectDetector`, ANE / `.npu`) -> 9:16 active-speaker reframing
 /// 4. Hardware VideoToolbox + CoreImage -> finished 9:16 short videos with dynamic word-by-word subtitles
 public final class LiteClipPipeline: @unchecked Sendable {
     public let asrEngine = Qwen3ASREngine()

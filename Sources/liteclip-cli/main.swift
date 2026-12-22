@@ -70,11 +70,6 @@ struct LiteClipCLI {
             guard let spec = LiteClipModelSpec.spec(withID: dlID) else {
                 throw CLIError("Unknown model ID '\(dlID)'. Run `liteclip-cli models` to list valid IDs.")
             }
-            if spec.preferredBackend == .ane && aneOK {
-                _ = try await LiteRTDispatchManager.shared.ensureAppleCoreAIDispatchDirectory { msg in
-                    print("  [dispatch] \(msg)")
-                }
-            }
             let url = try await ModelRegistry.shared.ensureModel(spec) { frac, msg in
                 if Int(frac * 100) % 10 == 0 || frac >= 1.0 {
                     print(String(format: "  [%@] %3.0f%% %@", spec.preferredBackend.badgeLabel, frac * 100, msg))
@@ -84,12 +79,6 @@ struct LiteClipCLI {
         }
 
         if downloadAll {
-            if aneOK {
-                let dir = try await LiteRTDispatchManager.shared.ensureAppleCoreAIDispatchDirectory { msg in
-                    print("  [dispatch] \(msg)")
-                }
-                print("  [dispatch] Ready: \(dir.path)/libLiteRtDispatch_AppleCoreAI.dylib")
-            }
             for spec in LiteClipModelSpec.defaultStack {
                 let url = try await ModelRegistry.shared.ensureModel(spec) { frac, msg in
                     if Int(frac * 100) % 10 == 0 || frac >= 1.0 {
@@ -240,8 +229,9 @@ struct LiteClipCLI {
                 print(String(format: "Frame 0 raw detections (%d objects, %.1f ms):", objs.count, ms))
                 for obj in objs.prefix(6) {
                     let box = obj.box
-                    print(String(format: "  cat=%d score=%.2f box=[x:%.2f..%.2f y:%.2f..%.2f] centerX=%.2f",
-                                 obj.category, box.score, box.minX, box.maxX, box.minY, box.maxY, box.centerX))
+                    let label = obj.categoryName ?? "cat=\(obj.category)"
+                    print(String(format: "  %@ score=%.2f box=[x:%.2f..%.2f y:%.2f..%.2f] centerX=%.2f",
+                                 label, box.score, box.minX, box.maxX, box.minY, box.maxY, box.centerX))
                 }
             }
         }

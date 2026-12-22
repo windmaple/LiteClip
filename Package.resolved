@@ -1,0 +1,24 @@
+{
+  "originHash" : "116df2d0b3313f3ea36debc8e664a1bcf12db508ac249541d9562029f7beacf4",
+  "pins" : [
+    {
+      "identity" : "litert-lm",
+      "kind" : "remoteSourceControl",
+      "location" : "https://github.com/google-ai-edge/LiteRT-LM",
+      "state" : {
+        "revision" : "a38b9962f8f24a65b23d2d870770e43d7da2c8f6",
+        "version" : "0.21.0"
+      }
+    },
+    {
+      "identity" : "mediapipe",
+      "kind" : "remoteSourceControl",
+      "location" : "https://github.com/google-ai-edge/mediapipe",
+      "state" : {
+        "revision" : "e8d09278e6b868635011a1c95f2863772be20606",
+        "version" : "1.5.0"
+      }
+    }
+  ],
+  "version" : 3
+}

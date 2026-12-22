@@ -19,7 +19,7 @@ struct SettingsView: View {
                     Text("On-Device Models")
                         .font(.title3.bold())
                         .foregroundColor(.white)
-                    Text("100% local on Apple Silicon via LiteRT: Gemma 4 31B (Metal GPU), Qwen3-ASR 0.6B (Metal GPU), and RF-DETR Nano (ANE).")
+                    Text("100% local on Apple Silicon via MediaPipe Tasks & LiteRT-LM: Gemma 4 31B (Metal GPU), Qwen3-ASR 0.6B (Metal GPU), and RF-DETR Nano (ANE).")
                         .font(.caption)
                         .foregroundColor(.white.opacity(0.6))
                 }

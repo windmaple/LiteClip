@@ -1,4 +1,4 @@
-// swift-tools-version: 6.0
+// swift-tools-version: 6.2
 import PackageDescription
 
 let package = Package(
@@ -9,26 +9,19 @@ let package = Package(
     products: [
         .library(name: "LiteClipCore", targets: ["LiteClipCore"]),
         .executable(name: "LiteClip", targets: ["LiteClipApp"]),
-        .executable(name: "liteclip-cli", targets: ["liteclip-cli"])
+        .executable(name: "liteclip-cli", targets: ["liteclip-cli"]),
+        .executable(name: "liteclip-llm", targets: ["liteclip-llm"])
+    ],
+    dependencies: [
+        .package(url: "https://github.com/google-ai-edge/mediapipe", from: "1.5.0"),
+        .package(url: "https://github.com/google-ai-edge/LiteRT-LM", from: "0.21.0")
     ],
     targets: [
-        // Official Google AI Edge LiteRT-LM v0.21.0 macOS binary (includes both LiteRT-LM & LiteRT C runtime)
-        .binaryTarget(
-            name: "CLiteRTLM_mac",
-            url: "https://github.com/google-ai-edge/LiteRT-LM/releases/download/v0.21.0/CLiteRTLM_mac.xcframework.zip",
-            checksum: "66eaa42dd57674203788a013d002fc6ac16da82a2608b84ebe25f98ac5da224e"
-        ),
-        // Minimal ABI-exact C declarations for LiteRT C API symbols exported by libCLiteRTLM_mac.dylib
-        .target(
-            name: "CLiteRTBridge",
-            path: "Sources/CLiteRTBridge",
-            publicHeadersPath: "include"
-        ),
         .target(
             name: "LiteClipCore",
             dependencies: [
-                "CLiteRTLM_mac",
-                "CLiteRTBridge"
+                .product(name: "MediaPipeTasksAudio", package: "mediapipe"),
+                .product(name: "MediaPipeTasksVision", package: "mediapipe")
             ],
             path: "Sources/LiteClipCore",
             swiftSettings: [
@@ -44,6 +37,19 @@ let package = Package(
                 .linkedFramework("Accelerate"),
                 .linkedFramework("VideoToolbox"),
                 .linkedFramework("QuartzCore")
+            ]
+        ),
+        // Isolated LiteRT-LM Swift worker process so MediaPipeTasksAudio (MediaPipeTasksLmRuntime)
+        // and LiteRTLM (CLiteRTLM_mac) never load duplicate C++ runtimes into the same address space,
+        // and so Gemma 4 31B's ~20 GB Metal GPU footprint is 100% reclaimed when clip selection finishes.
+        .executableTarget(
+            name: "liteclip-llm",
+            dependencies: [
+                .product(name: "LiteRTLM", package: "LiteRT-LM")
+            ],
+            path: "Sources/liteclip-llm",
+            swiftSettings: [
+                .swiftLanguageMode(.v5)
             ]
         ),
         .executableTarget(

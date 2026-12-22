@@ -365,13 +365,13 @@ public enum ClipLLMOption: String, CaseIterable, Identifiable, Codable, Sendable
 
     public var maxTokens: Int {
         switch self {
-        case .gemma4_31B_GPU: return 16384
+        case .gemma4_31B_GPU: return 4096
         }
     }
 
     public var maxPromptChars: Int {
         switch self {
-        case .gemma4_31B_GPU: return 36_000
+        case .gemma4_31B_GPU: return 8_500
         }
     }
 
