@@ -4,7 +4,7 @@
 
 <h1 align="center">LiteClip</h1>
 
-An on-device macOS app and debugging CLI for turning long videos into finished 9:16 vertical short videos with active-speaker auto-reframing and dynamic word-by-word subtitles - **100% locally on Apple Silicon using MediaPipe Tasks & LiteRT-LM** (no external API endpoints, no CoreML dependencies, no custom C bridge).
+An on-device macOS app and debugging CLI for turning long videos (interviews, public speeches, lectures, etc.) into finished 9:16 vertical short videos with active-speaker auto-reframing and dynamic word-by-word subtitles - **100% locally on Apple Silicon using MediaPipe Tasks & LiteRT-LM** (no external API endpoints, no CoreML dependencies, no custom C bridge).
 
 <p align="center">
   <img src="assets/screenshot.png" width="840" alt="LiteClip macOS app screenshot">
